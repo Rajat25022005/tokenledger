@@ -1,0 +1,90 @@
+-- ============================================================================
+-- FILE: sql/oltp/06_indexes_and_json_generated_cols.sql
+-- PHASE: Week 2 — Intermediate OLTP SQL (Indexing & Semi-Structured JSON)
+-- LAYER: MySQL 8 OLTP (`tl_oltp`)
+-- DEPENDENCIES: sql/oltp/05_subqueries_ctes_views.sql
+-- ============================================================================
+--
+-- GOAL
+-- ----
+-- Design high-impact composite and covering indexes on the 5M–10M row
+-- `llm_requests` table, extract and index hot attributes from its `JSON`
+-- `metadata` column using MySQL 8 Generated Columns, and prove every index's
+-- value with `EXPLAIN` / `EXPLAIN ANALYZE`.
+--
+-- EXACT SPECIFICATION — INDEXES & GENERATED COLUMNS TO BUILD
+-- ----------------------------------------------------------
+-- BEFORE adding each index, run `EXPLAIN ANALYZE` on its target query and
+-- record the baseline latency & rows examined!
+--
+-- 1. Composite Index (Equality-First, Range-Second — Leftmost Prefix Rule):
+--    - Target query: "All requests for org X between date A and date B, ordered
+--      by `requested_at` DESC."
+--    - Create `idx_req_org_time` on `llm_requests (org_id, requested_at)`.
+--    - Verify how equality on `org_id` + range on `requested_at` uses BOTH
+--      columns, while filtering ONLY on `requested_at` cannot use this index!
+--
+-- 2. Covering Index (Index-Only Scan — Zero Clustered-Index Lookups):
+--    - Target query: "Sum of `cost_usd`, `prompt_tokens`, `completion_tokens`,
+--      and `cache_hit` for org X over the last 30 days grouped by `model_id`."
+--    - Create `idx_req_org_time_model_cover` on:
+--      `(org_id, requested_at, model_id, status_id, cost_usd, prompt_tokens, completion_tokens, cache_hit)`.
+--    - Inspect `EXPLAIN`: look for `Extra: Using index` (meaning MySQL never even
+--      touched the main InnoDB table pages!).
+--    - Trade-off to measure & note: check `information_schema.TABLES.INDEX_LENGTH`
+--      before and after — covering indexes speed up reads massively but inflate
+--      disk/buffer-pool size and slow down OLTP inserts!
+--
+-- 3. ETL Watermark Index:
+--    - Target query (Week 4 `etl/extract.py`): "Extract all rows where
+--      `created_at > :last_watermark` ordered by `created_at, request_id`."
+--    - Create `idx_req_created_id` on `llm_requests (created_at, request_id)`.
+--
+-- 4. JSON Column + Indexed Generated Column (`metadata`):
+--    - Target query: "Filter and aggregate requests where `metadata->>'$.region' = 'eu-west-1'`
+--      and `requested_at >= '...'`."
+--    - Problem: A direct `WHERE JSON_UNQUOTE(JSON_EXTRACT(metadata, '$.region')) = 'eu-west-1'`
+--      forces a full table scan on 5M–10M rows!
+--    - Solution in MySQL 8:
+--      a) Add a `VIRTUAL` generated column `meta_region VARCHAR(32) GENERATED ALWAYS AS
+--         (metadata ->> '$.region') VIRTUAL` (note: VIRTUAL takes zero row storage
+--         in the base table; only the secondary index stores the extracted value!).
+--      b) Create a composite index `idx_req_region_time` on `(meta_region, requested_at)`.
+--      c) BONUS: Also compare `VIRTUAL` vs. `STORED` generated columns and test
+--         whether MySQL 8's optimizer automatically rewrites queries using
+--         `metadata ->> '$.region'` to hit the index on `meta_region`!
+--
+-- 5. Invoice Queue Index (prepares for Week 3 `SKIP LOCKED`):
+--    - Create `idx_invoice_jobs_poll` on `invoice_jobs (status, run_after, job_id)`.
+--
+-- MYSQL 8 GOTCHAS
+-- ---------------
+-- - Adding a `VIRTUAL` generated column in InnoDB is an `INSTANT` DDL operation
+--   (takes milliseconds even on 10M rows!), whereas adding a `STORED` generated
+--   column forces a full table rebuild! Adding the secondary index itself still
+--   scans the table once to build the B-tree.
+-- - Always match collation/type between the generated column expression and your
+--   query predicate (`->>` returns `utf8mb4_0900_ai_ci` VARCHAR; if types or
+--   collations mismatch, the optimizer silently refuses to use the index!).
+-- - Beware over-indexing OLTP tables: every extra index must be updated on every
+--   insert from `workers/stream_consumer.py`. Measure insert overhead too.
+-- - In MySQL 8, InnoDB appends the Primary Key (`request_id`) automatically to
+--   every secondary index leaf — you don't need to redundantly list `request_id`
+--   at the end of a covering index unless needed for ordering.
+--
+-- VERIFICATION & "TRY BREAKING IT" EXPERIMENTS
+-- --------------------------------------------
+-- 1. Run `EXPLAIN ANALYZE` before and after each index; confirm `Using index`
+--    on the covering query and `Index range scan` on the JSON `meta_region` query.
+-- 2. Try breaking the index: query `WHERE UPPER(meta_region) = 'EU-WEST-1'` and
+--    observe the plan revert to a full scan!
+-- 3. Inspect index cardinality via `SHOW INDEX FROM llm_requests;` and table vs.
+--    index size in MB via `information_schema.TABLES`.
+--
+-- INTERVIEW TALKING POINT
+-- -----------------------
+-- Explaining why InnoDB secondary indexes store the primary key (not a physical
+-- heap pointer like Postgres CTID), why a covering index avoids costly random
+-- clustered-index lookups, and how `VIRTUAL` generated columns let you index
+-- JSON attributes without paying double storage in the clustered table.
+-- ============================================================================

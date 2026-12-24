@@ -1,0 +1,78 @@
+-- ============================================================================
+-- FILE: sql/oltp/05_subqueries_ctes_views.sql
+-- PHASE: Week 2 — Intermediate OLTP SQL
+-- LAYER: MySQL 8 OLTP (`tl_oltp`)
+-- DEPENDENCIES: sql/oltp/04_basic_crud_and_joins.sql
+-- ============================================================================
+--
+-- GOAL
+-- ----
+-- Practice non-correlated/correlated subqueries, `EXISTS` vs. `IN`, readable
+-- multi-CTE pipelines, and implement **MySQL's substitute for Row-Level Security
+-- (RLS)** using tenant-scoped views and least-privilege user grants.
+--
+-- EXACT SPECIFICATION — EXERCISES TO WRITE
+-- ----------------------------------------
+-- Section A: Subqueries (`IN`, `EXISTS`, Scalar, Derived Tables)
+--   1. Find all organizations whose total spend last month exceeded the average
+--      monthly spend of organizations on the SAME `plan_id` (correlated subquery
+--      vs. CTE + JOIN rewrite — compare their `EXPLAIN` plans!).
+--   2. Find users who have at least one active production API key AND at least
+--      one billable request in the last 7 days using `EXISTS` (contrast against
+--      `IN` and note how `NOT IN` breaks silently if a subquery can return NULL!).
+--   3. Find each organization's single most expensive LLM request using a
+--      derived table (note: revisit with `ROW_NUMBER()` in Week 3).
+--
+-- Section B: Common Table Expressions (CTEs)
+--   4. Multi-step billing preview CTE:
+--      - CTE 1 (`monthly_usage`): aggregate billable tokens & cost per `(org_id, model_id)`
+--      - CTE 2 (`org_totals`): sum usage per `org_id` and add `plans.monthly_base_fee_usd`
+--      - Final SELECT: compare estimated invoice total against `organizations.monthly_budget_usd`
+--        and flag orgs projected to exceed 90% utilization.
+--   5. Model efficiency report CTE: compute cost-per-1K-output-tokens and
+--      cache-savings-usd per model family using clean layered CTEs.
+--
+-- Section C: Views & Tenant Isolation (MySQL's RLS Workaround)
+--   * CONTEXT: PostgreSQL has native Row-Level Security (`CREATE POLICY`).
+--     MySQL 8 does NOT have native RLS! In MySQL, multi-tenant isolation at the
+--     DB layer is achieved via **views + SQL SECURITY DEFINER + column/table
+--     privilege restriction** (or session variable / `CURRENT_USER()` mapping).
+--   6. Create a clean reporting view `v_org_monthly_spend_summary` summarizing
+--      active orgs, plans, request counts, and spend without exposing `api_keys.key_hash`.
+--   7. Create a tenant-mapping table `db_user_tenant_map(mysql_user, org_id)`
+--      and a security view `v_tenant_llm_requests` using `SQL SECURITY DEFINER`
+--      that filters `llm_requests` by joining `db_user_tenant_map` on
+--      `SUBSTRING_INDEX(USER(), '@', 1)` (or `CURRENT_USER()`).
+--   8. Create a restricted MySQL role/user (e.g., `tenant_acme_ro`) that has:
+--      - `SELECT` privilege ONLY on `tl_oltp.v_tenant_llm_requests`
+--      - ZERO privileges on the underlying `tl_oltp.llm_requests` base table!
+--
+-- MYSQL 8 GOTCHAS
+-- ---------------
+-- - `USER()` vs. `CURRENT_USER()` inside a `SQL SECURITY DEFINER` view:
+--   * `CURRENT_USER()` returns the VIEW DEFINER (usually root/admin!), NOT the
+--     connected tenant!
+--   * `USER()` returns the actual connected client account! Getting these two
+--     mixed up silently leaks EVERY tenant's rows — classic MySQL security bug!
+-- - MySQL views can use either `ALGORITHM = MERGE` (predicates pushed down into
+--   base table indexes) or `ALGORITHM = TEMPTABLE` (materializes full view into
+--   a temp table — catastrophic on 10M rows!). Check `EXPLAIN` to ensure your
+--   tenant view uses `MERGE` and still hits indexes on `org_id`!
+-- - MySQL 8 CTEs are materialized or merged depending on optimizer cost; you can
+--   inspect this in `EXPLAIN` and test `/*+ MERGE(cte_name) */` hints.
+--
+-- VERIFICATION & "TRY BREAKING IT" EXPERIMENTS
+-- --------------------------------------------
+-- 1. Log in as `tenant_acme_ro` in a separate terminal:
+--    - `SELECT COUNT(*) FROM tl_oltp.v_tenant_llm_requests;` -> returns ONLY Acme's rows!
+--    - `SELECT COUNT(*) FROM tl_oltp.llm_requests;` -> MUST fail with `SELECT command denied`!
+-- 2. Run `EXPLAIN` on `v_tenant_llm_requests` to verify MySQL did NOT materialize
+--    all 10M rows into a temp table.
+-- 3. Document this MySQL-vs-Postgres RLS pattern in `docs/mysql_vs_postgres_notes.md`.
+--
+-- INTERVIEW TALKING POINT
+-- -----------------------
+-- Knowing not just that MySQL lacks Postgres RLS, but the exact mechanics of
+-- `SQL SECURITY DEFINER` + `USER()` vs `CURRENT_USER()` + `ALGORITHM=MERGE`
+-- predicate pushdown, shows deep practical MySQL security mastery.
+-- ============================================================================

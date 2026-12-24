@@ -1,0 +1,56 @@
+# ==============================================================================
+# FILE: pyproject.toml
+# PHASE: Phase 0 — Python Environment & Dependency Spec
+# LAYER: Root / Python Tooling
+# DEPENDENCIES: Python 3.11+ (recommended: manage via uv, poetry, or venv + pip)
+# ==============================================================================
+#
+# GOAL
+# ----
+# Define the Python project metadata, runtime dependencies, and dev tools for
+# the data generator, cross-container ETL orchestrator, FastAPI service, Redis
+# workers, and benchmark runner.
+#
+# EXACT SPECIFICATION — SECTIONS TO AUTHOR
+# ----------------------------------------
+# 1. [build-system]:
+#    - Standard PEP 621 build backend (e.g., hatchling or setuptools).
+#
+# 2. [project]:
+#    - name: "tokenledger"
+#    - version: "0.1.0"
+#    - requires-python: ">=3.11"
+#    - Core dependencies to include:
+#      a) MySQL 8 driver (pick ONE and stay consistent across ETL/app/bench):
+#         - pymysql (pure Python, supports local_infile=True cleanly) OR
+#         - mysql-connector-python (official Oracle driver, C-extension option)
+#         - Also consider cryptography (required by pymysql for caching_sha2_password
+#           which is MySQL 8's default authentication plugin!).
+#      b) Redis client:
+#         - redis (redis-py >= 5.0, includes hiredis optional extra for speed)
+#      c) Thin API layer:
+#         - fastapi
+#         - uvicorn[standard]
+#         - pydantic-settings (typed loading of .env variables)
+#      d) Data generation & benchmarking:
+#         - numpy (vectorized Zipf/log-normal distributions for fast 5-10M row gen)
+#         - faker (realistic org names, emails, regions — generate a small pool once
+#           and sample with numpy, NEVER call faker.email() 10M times in a loop!)
+#         - rich or tabulate (clean CLI tables for benchmark & ETL summaries)
+#
+# 3. [project.optional-dependencies] -> dev:
+#    - pytest, httpx (testing FastAPI endpoints without booting a server)
+#    - ruff (fast linter & formatter)
+#
+# MYSQL 8 GOTCHA
+# --------------
+# MySQL 8 defaults to `caching_sha2_password` authentication. If you use
+# `pymysql` without installing the `cryptography` package, connection attempts
+# will fail with a RuntimeError about cryptography being required for sha256/
+# caching_sha2_password auth. Include `cryptography` from Day 1.
+#
+# VERIFICATION CHECKLIST
+# ----------------------
+# - Create a virtual environment and install the project in editable mode.
+# - Verify `python -c "import pymysql, cryptography, redis, fastapi, numpy"` works.
+# ==============================================================================

@@ -1,0 +1,103 @@
+-- ============================================================================
+-- FILE: sql/dw/04_etl_scd2_dimensions.sql
+-- PHASE: Week 4 — SQL-First SCD Type 2 (Hash-Diff) & Conformed Dimension Loads
+-- LAYER: MySQL 8 DW (`tl_dw`)
+-- DEPENDENCIES: sql/dw/02_staging_tables_ddl.sql (populated by `etl/extract.py`)
+-- ============================================================================
+--
+-- GOAL
+-- ----
+-- Load all conformed and SCD Type 2 dimensions in `tl_dw` PURELY IN SQL from
+-- the `stg_*` tables — using **SHA-256 hash-diff change detection** for
+-- `dim_model` and `dim_org` so historical revenue and plan-tier attribution stay
+-- 100% accurate across price changes and team reorganizations.
+--
+-- EXACT SPECIFICATION — DIMENSION MERGE LOGIC (IDEMPOTENT!)
+-- ---------------------------------------------------------
+-- Wrap each dimension merge in a transaction (or one transaction for all dims
+-- per ETL run) using a single consistent batch timestamp `@batch_ts = NOW(3)`
+-- (passed in by `etl/runner.py` or initialized at the top of the script).
+--
+-- 1. Conformed Dimension: `dim_status`
+--    - Upsert from `stg_request_statuses` using `INSERT ... AS new_s ON DUPLICATE KEY UPDATE`.
+--
+-- 2. Conformed Type-1 Dimension: `dim_user`
+--    - Compute `row_hash = SHA2(CONCAT_WS('|', org_id, email, full_name, role, is_active), 256)`.
+--    - Upsert from `stg_users` ONLY updating rows whose `row_hash` differs
+--      (avoids useless InnoDB write amplification when nothing changed!).
+--
+-- 3. Conformed Type-1 Dimension: `dim_api_key`
+--    - Same hash-guarded Type-1 upsert from `stg_api_keys`.
+--
+-- 4. SCD TYPE 2 Dimension: `dim_model` (CRITICAL!)
+--    - Tracked SCD2 attributes for `row_hash`:
+--      `SHA2(CONCAT_WS('|', provider, model_code, model_family, context_window,
+--        input_price_per_1m_usd, output_price_per_1m_usd,
+--        cached_input_price_per_1m_usd, is_active), 256)`
+--    - Handle TWO modes cleanly:
+--      a) **Initial Historical Seed** (when `dim_model` is empty & `stg_models`
+--         contains historical windows from `model_pricing_history`):
+--         Insert all historical pricing slices preserving their true
+--         `effective_from`, `effective_to` (COALESCE NULL -> `'9999-12-31 23:59:59.999'`),
+--         and `is_current` (`effective_to IS NULL`).
+--      b) **Incremental Hash-Diff SCD2 Merge** (every subsequent ETL run):
+--         Step 1 — **EXPIRE** changed current rows:
+--           `UPDATE dim_model d JOIN stg_models s ON d.model_id = s.model_id AND d.is_current = 1`
+--           `SET d.effective_to = @batch_ts, d.is_current = 0`
+--           `WHERE d.row_hash <> s_computed_hash;`
+--         Step 2 — **INSERT** new version rows for BOTH:
+--           - brand-new `model_id`s not yet in `dim_model`, AND
+--           - `model_id`s whose current row was just expired in Step 1 (i.e.,
+--             no active `is_current = 1` row currently exists for that `model_id`)!
+--           Set `effective_from = @batch_ts`, `effective_to = '9999-12-31 23:59:59.999'`,
+--           `is_current = 1`.
+--
+-- 5. SCD TYPE 2 Dimension: `dim_org` (Tracks Plan-Tier Changes & Team Moves!)
+--    - Tracked SCD2 attributes for `row_hash`:
+--      `SHA2(CONCAT_WS('|', COALESCE(parent_org_id, 0), root_org_id, org_depth,
+--        org_path, plan_code, monthly_base_fee_usd, monthly_budget_usd, is_active), 256)`
+--      (Note: use `COALESCE` on nullable columns! `CONCAT_WS` skips NULLs, which
+--      could cause hash collisions if two columns swap NULLs — always normalize
+--      NULLs explicitly like `COALESCE(CAST(parent_org_id AS CHAR), '__NULL__')`!)
+--    - Execute the exact same 2-step SCD2 pattern:
+--      * Step 1: Expire changed current rows (`is_current = 0`, `effective_to = @batch_ts`).
+--      * Step 2: Insert new versions (`is_current = 1`, `effective_from = @batch_ts`,
+--        `effective_to = '9999-12-31 23:59:59.999'`) for newly added or just-expired orgs.
+--    - Optional Type-1 overwrite for non-tracked cosmetic attributes (e.g., `org_name`
+--      typo fix if you choose NOT to trigger a new SCD2 version for name edits).
+--
+-- 6. Unknown / Late-Arriving Member (`sk = 0` or `-1`? Note UNSIGNED -> use explicit `0`?):
+--    - Decide whether to reserve a known fallback row or fail DQ strictly on
+--      missing keys (strict DQ fail is cleaner when dims always load BEFORE facts!).
+--
+-- MYSQL 8 GOTCHAS
+-- ---------------
+-- - **NO `MERGE` statement in MySQL 8!** (Unlike SQL Server, Oracle, BigQuery,
+--   or Postgres 15+). You MUST express SCD2 as an explicit 2-statement
+--   `UPDATE` (expire) + `INSERT` (new versions) inside a single transaction!
+--   Document this in `docs/mysql_vs_postgres_notes.md`.
+-- - **Half-open intervals `[effective_from, effective_to)`**: Make sure the old
+--   row's `effective_to` equals the new row's `effective_from` (`@batch_ts`) and
+--   point-in-time fact joins use `requested_at >= d.effective_from AND requested_at < d.effective_to`!
+--   If you use `BETWEEN`, a request occurring at the exact millisecond `@batch_ts`
+--   matches TWO dimension rows and **duplicates fact revenue**!
+-- - **Idempotency check**: If the exact same `stg_*` data is loaded twice in a
+--   row, `d.row_hash <> s_hash` matches ZERO rows, so ZERO expirations and ZERO
+--   new versions are created!
+--
+-- VERIFICATION & "TRY BREAKING IT" EXPERIMENTS
+-- --------------------------------------------
+-- 1. Run the ETL once, then immediately run it a SECOND time with no OLTP changes:
+--    confirm `COUNT(*)` in `dim_model` and `dim_org` is IDENTICAL (zero churn).
+-- 2. In `tl_oltp`, upgrade 1 org from `'pro'` to `'team'` and cut 1 model's
+--    output price by 20%. Re-run the ETL:
+--    - Confirm that org now has 2 rows in `dim_org` (1 with `is_current=0`,
+--      1 with `is_current=1`), with contiguous `effective_to = effective_from`.
+--    - Confirm that model has a new `model_sk` with the new price.
+--
+-- INTERVIEW TALKING POINT
+-- -----------------------
+-- Explaining why `SHA2` hash-diff avoids fragile 12-column `OR` comparisons, why
+-- `COALESCE` prevents NULL hash collisions, and why half-open `[effective_from,
+-- effective_to)` prevents `BETWEEN` join fan-outs on boundary timestamps.
+-- ============================================================================

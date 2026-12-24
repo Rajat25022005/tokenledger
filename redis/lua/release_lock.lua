@@ -1,0 +1,39 @@
+-- ============================================================================
+-- FILE: redis/lua/release_lock.lua
+-- PHASE: Week 4 & Week 6 — Atomic Distributed Lock Safe Release (Redis Lua)
+-- LAYER: Redis Coordination (`etl/lock.py`)
+-- DEPENDENCIES: etl/lock.py
+-- ============================================================================
+--
+-- GOAL
+-- ----
+-- Atomically verify lock ownership and delete the Redis distributed lock key
+-- (`tl:lock:etl`) ONLY IF the stored value still equals this caller's unique
+-- owner token.
+--
+-- EXACT SPECIFICATION — KEYS, ARGV & LOGIC
+-- ----------------------------------------
+-- Input Parameters:
+--   - `KEYS[1]`: lock key (e.g., `tl:lock:etl`)
+--   - `ARGV[1]`: caller's unique owner token (UUID / host:pid:uuid)
+--
+-- Logic (4 lines of Lua!):
+--   1. Call `redis.call('GET', KEYS[1])`.
+--   2. If the returned value strictly equals `ARGV[1]`:
+--      - Return `redis.call('DEL', KEYS[1])` (returns `1` = released by owner).
+--   3. Else:
+--      - Return `0` (lock expired or is now owned by another worker — DO NOT DELETE!).
+--
+-- BONUS EXTENSION (OPTIONAL SECOND SCRIPT OR MODE)
+-- ------------------------------------------------
+-- You can also write a sibling compare-and-pexpire script (or branch on `ARGV[2]`)
+-- to atomically renew `PEXPIRE KEYS[1] new_ttl_ms` ONLY IF `GET KEYS[1] == ARGV[1]`
+-- for long-running initial 10M-row ETL backfills!
+--
+-- VERIFICATION CHECKLIST
+-- ----------------------
+-- 1. `SET tl:lock:test "token-A" NX PX 60000`
+-- 2. Run script with `ARGV[1] = "token-B"` -> MUST return `0` and key MUST still
+--    exist with value `"token-A"`.
+-- 3. Run script with `ARGV[1] = "token-A"` -> MUST return `1` and key MUST be gone.
+-- ============================================================================

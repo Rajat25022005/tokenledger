@@ -1,0 +1,62 @@
+-- ============================================================================
+-- FILE: sql/oltp/02_seed_reference_data.sql
+-- PHASE: Week 1 — Basic SQL on OLTP
+-- LAYER: MySQL 8 OLTP (`tl_oltp`)
+-- DEPENDENCIES: sql/oltp/01_schema_ddl.sql
+-- ============================================================================
+--
+-- GOAL
+-- ----
+-- Populate the small, deterministic reference tables (`plans`, `models`,
+-- `model_pricing_history`, `request_statuses`) plus a small illustrative org
+-- hierarchy tree so you can test basic queries immediately before generating
+-- 5M–10M synthetic rows.
+--
+-- EXACT SPECIFICATION — SEED DATA TO INSERT
+-- -----------------------------------------
+-- Make this script idempotent (e.g., use `INSERT IGNORE` or `ON DUPLICATE KEY UPDATE`
+-- so re-running it never fails with duplicate key errors).
+--
+-- 1. `plans` (4 tiers):
+--    - `free`: $0/mo, $5/day budget, 20 RPM, 40,000 TPM
+--    - `pro`: $49/mo, $100/day budget, 120 RPM, 300,000 TPM
+--    - `team`: $299/mo, $1,000/day budget, 600 RPM, 2,000,000 TPM
+--    - `enterprise`: $1,999/mo, $10,000/day budget, 3,000 RPM, 10,000,000 TPM
+--
+-- 2. `request_statuses` (6 deterministic IDs):
+--    - 1: 'ok' (billable=1, is_error=0)
+--    - 2: 'rate_limited' (billable=0, is_error=1)
+--    - 3: 'budget_exceeded' (billable=0, is_error=1)
+--    - 4: 'timeout' (billable=0, is_error=1)
+--    - 5: 'upstream_error' (billable=0, is_error=1)
+--    - 6: 'invalid_request' (billable=0, is_error=1)
+--
+-- 3. `models` (8–12 realistic models across 4 providers):
+--    - e.g., OpenAI (`gpt-4o`, `gpt-4o-mini`, `o3-mini`), Anthropic (`claude-3-7-sonnet`,
+--      `claude-3-5-haiku`), Google (`gemini-2.5-pro`, `gemini-2.5-flash`),
+--      Meta/Open (`llama-3.3-70b`, `llama-3.1-8b`).
+--    - Include realistic per-1M token input, output, and cached-input prices.
+--
+-- 4. `model_pricing_history` (CRITICAL FOR SCD TYPE 2 TESTING!):
+--    - Seed at least 2–3 models with MULTIPLE historical price windows (e.g.,
+--      a price cut on `2025-07-01` and another on `2026-01-01`).
+--    - Keep the active price in `models` equal to the latest `effective_to IS NULL`
+--      row in `model_pricing_history`.
+--    - Why? In Week 4, when you load `tl_dw.dim_model`, these price transitions
+--      let you prove that a request from June 2025 is billed at the June price
+--      while a request from February 2026 uses the new price!
+--
+-- 5. Optional smoke-test org tree (3 levels deep):
+--    - Root Enterprise Corp (`parent_org_id = NULL`)
+--      -> Child Engineering Dept (`parent_org_id = Root`)
+--         -> Grandchild ML Platform Team (`parent_org_id = Engineering`)
+--      -> Child Product Dept (`parent_org_id = Root`)
+--    - Keep IDs clean (or let `generate_data.py` generate the full 500-org forest).
+--
+-- VERIFICATION CHECKLIST
+-- ----------------------
+-- - Verify `SELECT COUNT(*) FROM plans;` = 4 and `request_statuses` = 6.
+-- - Verify every `model_id` in `models` has exactly one row in
+--   `model_pricing_history` where `effective_to IS NULL`.
+-- - Verify running this script a second time causes zero errors and zero duplicate rows.
+-- ============================================================================

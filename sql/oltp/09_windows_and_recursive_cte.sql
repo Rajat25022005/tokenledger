@@ -1,0 +1,85 @@
+-- ============================================================================
+-- FILE: sql/oltp/09_windows_and_recursive_cte.sql
+-- PHASE: Week 3 — Advanced OLTP SQL (Window Functions & Recursive CTEs)
+-- LAYER: MySQL 8 OLTP (`tl_oltp`)
+-- DEPENDENCIES: sql/oltp/06_indexes_and_json_generated_cols.sql
+-- ============================================================================
+--
+-- GOAL
+-- ----
+-- Master MySQL 8 window functions (introduced in 8.0) and Recursive CTEs to
+-- traverse the multi-level `organizations.parent_org_id` hierarchy, roll up
+-- enterprise-wide spend from leaf teams to root holding companies, and compute
+-- operational rankings and rolling metrics.
+--
+-- EXACT SPECIFICATION — QUERIES TO WRITE
+-- --------------------------------------
+-- Section A: Recursive CTEs (Org Hierarchy Tree)
+--   1. Full Org Tree Traversal (`WITH RECURSIVE org_tree AS ...`):
+--      - Anchor member: all root organizations (`parent_org_id IS NULL`) with
+--        `depth = 0`, `root_org_id = org_id`, `org_path = CAST(org_slug AS CHAR(500))`.
+--      - Recursive member: join `organizations` to `org_tree` on `parent_org_id = org_tree.org_id`,
+--        incrementing `depth + 1` and appending `' > ' || child.org_slug` to `org_path`.
+--      - Safety guard: add `WHERE depth < 10` (and optionally check `FIND_IN_SET` /
+--        `LOCATE` cycle protection) so bad data can NEVER trigger infinite recursion!
+--   2. Hierarchical Spend Rollup:
+--      - Join `org_tree` (mapping every descendant to every ancestor — closure
+--        expansion!) against 30-day `org_daily_budgets` spend so each parent
+--        organization sees BOTH:
+--        * `direct_spend_usd` (requests made directly under that org)
+--        * `rolled_up_subtree_spend_usd` (direct + all child/grandchild teams)
+--        * `child_org_count`
+--   3. Bottom-Up Lineage Lookup:
+--      - Given a single leaf team `org_id`, recursively climb UP `parent_org_id`
+--        to find its root enterprise account and billing parent.
+--
+-- Section B: Operational Window Functions on `tl_oltp`
+--   4. Per-Org Model Ranking (`ROW_NUMBER`, `RANK`, `DENSE_RANK`):
+--      - Rank models by 30-day spend within each org and contrast how ties
+--        behave across all three functions.
+--   5. Running Daily Budget Burn & Budget-Depletion Detection:
+--      - Over `org_daily_budgets`, compute cumulative monthly spend per org using
+--        `SUM(spend_usd) OVER (PARTITION BY org_id, DATE_FORMAT(budget_date, '%Y-%m')
+--        ORDER BY budget_date ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)`
+--        and identify the exact calendar day each org crossed its `monthly_budget_usd`!
+--   6. Request Burst / Inter-Arrival Latency Analysis (`LAG` / `LEAD`):
+--      - For a high-traffic API key over a 1-hour window, compute milliseconds
+--        since the previous request (`TIMESTAMPDIFF` / `LAG(requested_at)`) and
+--        flag sudden latency spikes (> 3x the trailing 10-request moving average
+--        using `AVG(latency_ms) OVER (... ROWS BETWEEN 10 PRECEDING AND 1 PRECEDING)`).
+--   7. Named `WINDOW` Clause Cleanup:
+--      - Refactor a query with 4+ window functions sharing the same partition/order
+--        using MySQL 8's `WINDOW w AS (PARTITION BY ... ORDER BY ...)` clause.
+--   8. `ROWS` vs. `RANGE` Frame Comparison:
+--      - Write a small side-by-side query on `org_daily_budgets` (with a missing
+--        calendar day!) contrasting `ROWS BETWEEN 6 PRECEDING AND CURRENT ROW`
+--        (last 7 *rows*, which silently spans >7 calendar days if a day is missing!)
+--        vs. `RANGE BETWEEN INTERVAL 6 DAY PRECEDING AND CURRENT ROW` (true 7-day
+--        calendar window!).
+--
+-- MYSQL 8 GOTCHAS
+-- ---------------
+-- - In a Recursive CTE, MySQL fixes each column's data type & max length from
+--   the **anchor member**! If your anchor uses `org_slug` (VARCHAR(80)) without
+--   `CAST(org_slug AS CHAR(500))`, concatenating child slugs will fail with
+--   Error 1406 ("Data too long for column")!
+-- - MySQL 8 supports `RANGE BETWEEN INTERVAL ... PRECEDING` on `DATE`/`DATETIME`
+--   ORDER BY keys — a super clean way to handle missing-day gaps in rolling sums!
+-- - Window functions execute AFTER `WHERE`, `GROUP BY`, and `HAVING` — so you
+--   cannot filter on `ROW_NUMBER() <= 3` in `WHERE`; wrap it in a CTE or derived
+--   table (MySQL does NOT have Snowflake/BigQuery's `QUALIFY` clause!).
+--
+-- VERIFICATION CHECKLIST
+-- ----------------------
+-- - Verify `SUM(direct_spend_usd)` across all orgs equals total platform spend,
+--   while `SUM(rolled_up_subtree_spend_usd)` across ONLY `depth = 0` root orgs
+--   ALSO equals total platform spend (no double-counting or orphaned teams!).
+-- - Confirm the `ROWS` vs. `RANGE` frame query produces visibly different numbers
+--   for an org that had zero traffic on at least one day.
+--
+-- INTERVIEW TALKING POINT
+-- -----------------------
+-- Highlighting the `CAST` anchor-width trap in MySQL recursive CTEs, the
+-- `ROWS` vs. `RANGE INTERVAL` missing-date pitfall in rolling averages, and
+-- why MySQL lacks `QUALIFY` (requiring a CTE wrapper for top-N filtering).
+-- ============================================================================

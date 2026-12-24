@@ -1,0 +1,85 @@
+-- ============================================================================
+-- FILE: sql/dw/06_etl_summary_tables.sql
+-- PHASE: Week 5 — Pre-Aggregated Summary Table Refresh (MySQL MV Substitute)
+-- LAYER: MySQL 8 DW (`tl_dw`)
+-- DEPENDENCIES: sql/dw/05_etl_fact_loads.sql
+-- ============================================================================
+--
+-- GOAL
+-- ----
+-- Refresh `tl_dw.agg_daily_org_model` incrementally after each `fact_requests`
+-- load, giving dashboard queries sub-10ms performance by reducing 5M–10M raw
+-- request rows down to ~100K–300K pre-aggregated daily summary rows.
+--
+-- WHY THIS EXISTS IN MYSQL 8
+-- --------------------------
+-- PostgreSQL has `CREATE MATERIALIZED VIEW ... REFRESH MATERIALIZED VIEW`,
+-- and ClickHouse/Snowflake have incremental materialized views. MySQL 8 has
+-- **NO materialized views**. The production MySQL pattern is an explicit
+-- summary table refreshed incrementally by the ETL pipeline for ONLY the
+-- `date_key`s affected by the current batch!
+--
+-- EXACT SPECIFICATION — INCREMENTAL REFRESH ALGORITHM
+-- ---------------------------------------------------
+-- Wrap the incremental refresh inside a single atomic transaction (`START TRANSACTION; ... COMMIT;`)
+-- so dashboards NEVER see a half-deleted/empty day while a refresh is in flight!
+--
+-- Step 1: Identify Touched Dates (`affected_dates`)
+--   - Determine the distinct `DATE(requested_at)` / `date_key` values present in
+--     `stg_llm_requests` for this ETL batch (typically 1–2 days during steady-state
+--     incremental runs, or all days during initial backfill!).
+--   - Store them in a temporary table `tmp_affected_dates (request_date DATE PK, date_key INT UNSIGNED)`.
+--
+-- Step 2: Delete Existing Summary Rows ONLY for Affected Dates
+--   - `DELETE a FROM agg_daily_org_model a JOIN tmp_affected_dates t ON a.date_key = t.date_key;`
+--   - Why delete-and-reinsert for touched days instead of adding deltas?
+--     Because delete-and-reinsert from `fact_requests` for the affected day(s)
+--     is **100% idempotent**! Even if an ETL batch is replayed 5 times, the summary
+--     table can NEVER double-count!
+--
+-- Step 3: Re-Aggregate from `fact_requests` (Exploiting Partition Pruning!)
+--   - Insert into `agg_daily_org_model` by aggregating `fact_requests` filtered
+--     to the affected `request_date` range (use `request_date BETWEEN @min_dt AND @max_dt`
+--     so InnoDB prunes partitions on `fact_requests` AND joins `tmp_affected_dates`!).
+--   - Group by: `(date_key, org_sk, model_sk, status_sk)`
+--   - Compute:
+--     * `request_count = COUNT(*)`
+--     * `cache_hit_count = SUM(cache_hit)`
+--     * `prompt_tokens = SUM(prompt_tokens)`
+--     * `completion_tokens = SUM(completion_tokens)`
+--     * `cached_tokens = SUM(cached_tokens)`
+--     * `total_cost_usd = SUM(cost_usd)`
+--     * `total_latency_ms = SUM(latency_ms)` (additive numerator!)
+--     * `max_latency_ms = MAX(latency_ms)`
+--     * `refreshed_at = NOW(3)`
+--
+-- Step 4: Commit & Drop Temp Table
+--   - `COMMIT;` and `DROP TEMPORARY TABLE IF EXISTS tmp_affected_dates;`.
+--
+-- MYSQL 8 GOTCHAS
+-- ---------------
+-- - **Partition Pruning Gotcha**: Joining `fact_requests` ONLY via `date_key`
+--   (an INT column) will NOT prune `RANGE COLUMNS(request_date)` partitions!
+--   You MUST include a sargable predicate on `fact_requests.request_date`
+--   (e.g., `request_date >= @min_affected_date AND request_date <= @max_affected_date`)
+--   so MySQL only touches the 1–2 affected monthly partitions! Verify with `EXPLAIN`!
+-- - **Transaction isolation during refresh**: Because Step 2 (DELETE) and Step 3
+--   (INSERT) execute inside ONE InnoDB transaction, concurrent dashboard readers
+--   under MVCC continue seeing the previous consistent snapshot until `COMMIT`!
+--
+-- VERIFICATION CHECKLIST
+-- ----------------------
+-- 1. Compare `SUM(total_cost_usd)` and `SUM(request_count)` across ALL of
+--    `agg_daily_org_model` vs. ALL of `fact_requests` -> MUST match to the exact
+--    micro-dollar (`0.000000` variance)!
+-- 2. Compare row count ratio: e.g., `5,000,000` rows in `fact_requests` vs.
+--    `~250,000` rows in `agg_daily_org_model` (~20x–50x reduction -> huge benchmark win!).
+-- 3. Run `EXPLAIN` on Step 3 for a 1-day incremental batch and verify ONLY 1
+--    partition of `fact_requests` is scanned.
+--
+-- INTERVIEW TALKING POINT
+-- -----------------------
+-- Delete-and-reinsert by touched partition/date inside a single ACID transaction
+-- makes summary refreshes both **atomic to readers** (zero blank dashboards) and
+-- **mathematically idempotent** on retries (zero double-counting).
+-- ============================================================================

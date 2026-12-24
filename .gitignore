@@ -1,0 +1,40 @@
+# ==============================================================================
+# FILE: .gitignore
+# PHASE: Phase 0 — Repository Hygiene
+# LAYER: Root / Tooling
+# DEPENDENCIES: None
+# ==============================================================================
+#
+# GOAL
+# ----
+# Keep the repository clean so secrets, multi-gigabyte synthetic CSV dumps,
+# Python virtual environments, and raw benchmark outputs are never committed.
+#
+# EXACT SPECIFICATION — PATTERNS TO ADD
+# -------------------------------------
+# 1. Python artifacts:
+#    - __pycache__/, *.py[cod], .pytest_cache/, .mypy_cache/, .ruff_cache/
+#    - .venv/, venv/, env/, *.egg-info/, dist/, build/
+# 2. Environment & local secrets:
+#    - .env, .env.local, .env.*.local
+#    - Keep .env.example tracked (do NOT ignore it).
+# 3. Synthetic data dumps (CRITICAL — 5M to 10M rows will be 1-3 GB of CSVs):
+#    - data/generated/
+#    - data/staging/
+#    - *.csv, *.tsv, *.parquet (except small checked-in fixtures if you add any)
+# 4. Benchmark raw outputs & temporary logs:
+#    - benchmarks/results/*.json
+#    - benchmarks/results/*.csv
+#    - logs/, *.log
+# 5. OS & Editor noise:
+#    - .DS_Store, Thumbs.db, .vscode/, .idea/
+# 6. Local Docker bind-mount data directories (if you use bind mounts instead of
+#    named Docker volumes):
+#    - .docker_data/
+#
+# VERIFICATION CHECKLIST
+# ----------------------
+# - Initialize git (git init) and create a dummy .env and data/generated/test.csv.
+# - Run `git status` and verify neither file appears as untracked.
+# - Confirm `.env.example` DOES appear as trackable.
+# ==============================================================================

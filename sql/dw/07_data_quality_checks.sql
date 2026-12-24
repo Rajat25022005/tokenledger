@@ -1,0 +1,82 @@
+-- ============================================================================
+-- FILE: sql/dw/07_data_quality_checks.sql
+-- PHASE: Week 5 — Automated Warehouse Data Quality & Reconciliation Suite
+-- LAYER: MySQL 8 DW (`tl_dw`)
+-- DEPENDENCIES: sql/dw/06_etl_summary_tables.sql
+-- ============================================================================
+--
+-- GOAL
+-- ----
+-- Run automated, SQL-based data-quality assertions at the end of EVERY ETL run
+-- (called by `etl/runner.py` BEFORE bumping the Redis cache version key!).
+-- If ANY critical check fails, the ETL marks `etl_run_log.status = 'dq_failed'`
+-- and refuses to serve corrupted data to dashboards.
+--
+-- WHY THIS FILE IS ESSENTIAL IN MYSQL 8
+-- -------------------------------------
+-- Remember: `fact_requests` is partitioned, so MySQL 8 FORBIDS foreign keys on
+-- it. That means **your SQL DQ suite IS your referential integrity firewall**!
+--
+-- EXACT SPECIFICATION — 8 MANDATORY DQ CHECKS TO WRITE
+-- ----------------------------------------------------
+-- Structure every check to return a standardized result row:
+--   `(check_name VARCHAR, status ENUM('PASS','FAIL'), failed_count BIGINT, details VARCHAR)`
+-- Combine them via `UNION ALL` (or a stored procedure `sp_run_dq_checks`) so
+-- `etl/runner.py` can read all 8 rows in one call and fail if any `status = 'FAIL'`!
+--
+-- Check 1: Orphan Key Check — `fact_requests` vs. ALL 6 Dimensions
+--   - Verify ZERO rows in `fact_requests` have a `date_key`, `org_sk`, `model_sk`,
+--     `user_sk`, `api_key_sk`, or `status_sk` missing from its dimension table
+--     (`LEFT JOIN ... WHERE dim.sk IS NULL`).
+--
+-- Check 2: Summary Table Reconciliation (`agg_daily_org_model` vs. `fact_requests`)
+--   - Compare `SUM(request_count)` vs. `COUNT(*)`, `SUM(total_cost_usd)` vs.
+--     `SUM(cost_usd)`, and `SUM(prompt_tokens + completion_tokens)` vs.
+--     `SUM(total_tokens)`.
+--   - Must have `ABS(diff) = 0`!
+--
+-- Check 3: SCD Type 2 Single-Current-Row Invariant (`dim_model` & `dim_org`)
+--   - For every natural key (`model_id`, `org_id`), verify `SUM(is_current) = 1`
+--     (no natural key can have 0 active rows or 2 active rows!).
+--
+-- Check 4: SCD Type 2 Non-Overlapping & Contiguous Interval Invariant
+--   - Using `LEAD(effective_from) OVER (PARTITION BY org_id ORDER BY effective_from)`,
+--     verify that for every non-current version, `effective_to = next_effective_from`
+--     (zero gaps where a request could be dropped; zero overlaps where a request
+--     could double-count!). Repeat for `dim_model`.
+--
+-- Check 5: Fact Grain Uniqueness Check
+--   - Verify no duplicate `request_id` exists across different `request_date`
+--     partitions in `fact_requests` (remember: PK is `(request_id, request_date)`,
+--     so MySQL alone would NOT stop the same `request_id` from landing in two
+--     different date partitions if a bug mutated `requested_at`!).
+--
+-- Check 6: Domain & Measure Sanity Guards
+--   - Verify ZERO negative `cost_usd`, negative `latency_ms`, `total_tokens <>
+--     prompt_tokens + completion_tokens`, or `utilization_pct < 0`.
+--
+-- Check 7: Accumulating Snapshot Lifecycle Consistency (`fact_invoice_lifecycle`)
+--   - Verify that if `current_status = 'paid'`, then `paid_date_key <> 0` and
+--     `issued_date_key <> 0` and `days_to_pay >= 0` (no paid-before-issued anomalies!).
+--
+-- Check 8: Cross-Container OLTP-vs-DW Row Count & Revenue Reconciliation
+--   - Because `tl_oltp` is on Container 1 (`:3306`) and `tl_dw` is on Container 2
+--     (`:3307`), have `etl/runner.py` fetch `(COUNT(*), SUM(cost_usd))` from
+--     `tl_oltp.llm_requests WHERE created_at <= @watermark_ts` and pass them as
+--     parameters into Check 8 (or assert them in Python right alongside Checks 1–7)!
+--
+-- VERIFICATION & "TRY BREAKING IT" EXPERIMENTS
+-- --------------------------------------------
+-- 1. Run `make dq-check` after a clean ETL -> all 8 checks return `PASS`.
+-- 2. Temporarily corrupt ONE row inside a rolled-back transaction (e.g., set an
+--    invalid `model_sk = 999999` on a test row, or duplicate `is_current = 1` in
+--    `dim_org`), run your DQ check inside that same transaction, and PROVE your
+--    DQ suite actually catches the defect before rolling back!
+--
+-- INTERVIEW TALKING POINT
+-- -----------------------
+-- Notice Check 5: on a MySQL partitioned table with composite PK `(request_id,
+-- request_date)`, the database enforces uniqueness only *within* a partition —
+-- catching cross-partition duplicate natural keys in the DQ suite shows deep
+-- understanding of partitioned storage trade-offs!
+-- ============================================================================

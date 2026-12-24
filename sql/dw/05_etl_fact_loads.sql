@@ -1,0 +1,112 @@
+-- ============================================================================
+-- FILE: sql/dw/05_etl_fact_loads.sql
+-- PHASE: Weeks 4–5 — SQL-First Incremental Fact Loads (All 3 Kimball Types)
+-- LAYER: MySQL 8 DW (`tl_dw`)
+-- DEPENDENCIES: sql/dw/04_etl_scd2_dimensions.sql (dims MUST load BEFORE facts!)
+-- ============================================================================
+--
+-- GOAL
+-- ----
+-- Load all three fact table types incrementally and idempotently from `stg_*`
+-- tables into `tl_dw`, performing **point-in-time SCD2 surrogate key lookups**
+-- so historical requests always map to the model price and org plan tier that
+-- were active when the request actually happened.
+--
+-- EXACT SPECIFICATION — 3 FACT LOADS TO WRITE
+-- -------------------------------------------
+--
+-- === 1. TRANSACTION FACT: `fact_requests` ===
+-- Source: `stg_llm_requests`
+-- Requirements:
+--   - Join `stg_llm_requests r` to:
+--     * `dim_date dd` ON `dd.full_date = DATE(r.requested_at)`
+--     * `dim_status ds` ON `ds.status_id = r.status_id`
+--     * `dim_user du` ON `du.user_id = r.user_id`
+--     * `dim_api_key dk` ON `dk.api_key_id = r.api_key_id`
+--     * `dim_model dm` (POINT-IN-TIME SCD2 JOIN!):
+--       `ON dm.model_id = r.model_id AND r.requested_at >= dm.effective_from AND r.requested_at < dm.effective_to`
+--     * `dim_org do` (POINT-IN-TIME SCD2 JOIN!):
+--       `ON do.org_id = r.org_id AND r.requested_at >= do.effective_from AND r.requested_at < do.effective_to`
+--   - Compute derived columns:
+--     * `request_date = DATE(r.requested_at)`
+--     * `total_tokens = r.prompt_tokens + r.completion_tokens`
+--   - **IDEMPOTENCY (CRITICAL FOR OVERLAP-WINDOW WATERMARKS!)**:
+--     Because `etl/extract.py` uses a 5-minute overlap lookback window to catch
+--     late-committed OLTP transactions, some `request_id`s in `stg_llm_requests`
+--     may ALREADY exist in `fact_requests`!
+--     Use `INSERT IGNORE INTO fact_requests ...` (relying on `PRIMARY KEY
+--     (request_id, request_date)`) OR `LEFT JOIN fact_requests existing ON ...
+--     WHERE existing.request_id IS NULL` so re-running a batch NEVER duplicates
+--     rows or crashes on duplicate PK!
+--   - Edge case for historical seed: What if an initial `dim_org` row was created
+--     with `effective_from = NOW()` instead of `org_created_date`?
+--     **FIX THIS AT SEED TIME**: When first seeding `dim_org`, set initial
+--     `effective_from = '1970-01-01 00:00:00.000'` (or `org.created_at`) so EVERY
+--     historical request finds a matching point-in-time `dim_org` row!
+--
+-- === 2. PERIODIC SNAPSHOT FACT: `fact_org_budget_daily` ===
+-- Source: `stg_org_daily_budgets`
+-- Requirements:
+--   - Join `stg_org_daily_budgets b` to:
+--     * `dim_date dd` ON `dd.full_date = b.budget_date`
+--     * `dim_org do` ON `do.org_id = b.org_id` using end-of-day point-in-time
+--       lookup (or `is_current = 1` for today's live snapshot; point-in-time at
+--       `CONCAT(b.budget_date, ' 23:59:59.999')` is cleanest for historical days!).
+--   - Compute snapshot measures:
+--     * `remaining_budget_usd = GREATEST(b.budget_limit_usd - b.spend_usd, 0)` (or signed difference — pick and document in data dictionary!)
+--     * `utilization_pct = CASE WHEN b.budget_limit_usd > 0 THEN ROUND((b.spend_usd / b.budget_limit_usd) * 100, 2) ELSE 0 END`
+--     * `is_over_budget = CASE WHEN b.spend_usd > b.budget_limit_usd THEN 1 ELSE 0 END`
+--   - **IDEMPOTENT UPSERT**:
+--     Today's periodic snapshot updates repeatedly as new requests arrive throughout
+--     the day! Use `INSERT INTO fact_org_budget_daily (...) SELECT ... AS new_b
+--     ON DUPLICATE KEY UPDATE ...` on `PRIMARY KEY (date_key, org_id)`.
+--
+-- === 3. ACCUMULATING SNAPSHOT FACT: `fact_invoice_lifecycle` ===
+-- Source: `stg_invoices`
+-- Requirements:
+--   - Join `stg_invoices inv` to `dim_org do` (at `inv.created_at` point-in-time).
+--   - Map EACH milestone timestamp to its role-playing `dim_date.date_key`:
+--     * `billing_month_date_key = CAST(DATE_FORMAT(inv.billing_period_start, '%Y%m%d') AS UNSIGNED)`
+--     * `created_date_key = CAST(DATE_FORMAT(inv.created_at, '%Y%m%d') AS UNSIGNED)`
+--     * `issued_date_key = COALESCE(CAST(DATE_FORMAT(inv.issued_at, '%Y%m%d') AS UNSIGNED), 0)`
+--     * `due_date_key = COALESCE(CAST(DATE_FORMAT(inv.due_at, '%Y%m%d') AS UNSIGNED), 0)`
+--     * `paid_date_key = COALESCE(CAST(DATE_FORMAT(inv.paid_at, '%Y%m%d') AS UNSIGNED), 0)`
+--   - Compute lifecycle lag measures:
+--     * `days_to_issue = CASE WHEN inv.issued_at IS NOT NULL THEN DATEDIFF(inv.issued_at, inv.created_at) ELSE NULL END`
+--     * `days_to_pay = CASE WHEN inv.paid_at IS NOT NULL AND inv.issued_at IS NOT NULL THEN DATEDIFF(inv.paid_at, inv.issued_at) ELSE NULL END`
+--     * `is_paid_late = CASE WHEN inv.paid_at IS NOT NULL AND inv.due_at IS NOT NULL AND inv.paid_at > inv.due_at THEN 1 ELSE 0 END`
+--   - **IDEMPOTENT UPDATE-IN-PLACE**:
+--     Use `INSERT INTO fact_invoice_lifecycle (...) SELECT ... AS new_i ON DUPLICATE KEY UPDATE ...`
+--     so when an invoice transitions from `draft` -> `issued` -> `paid` in `tl_oltp`,
+--     its existing warehouse row updates smoothly with the new milestone date keys
+--     and lag metrics!
+--
+-- MYSQL 8 GOTCHAS
+-- ---------------
+-- - Watch out for **dropped rows** on INNER JOINs! If a request's `requested_at`
+--   falls outside every `dim_model` or `dim_org` `[effective_from, effective_to)`
+--   window, an INNER JOIN silently drops the row — and `07_data_quality_checks.sql`
+--   MUST catch that immediately via row-count reconciliation!
+-- - When inserting 1M+ rows into `fact_requests` during initial backfill, chunk
+--   by date/month (or batch of 250k rows) so undo logs stay small and commits
+--   remain fast.
+-- - `INSERT IGNORE` silences *all* conversion errors (not just duplicate keys!).
+--   Verify `SHOW WARNINGS` or ensure staging types already match strictly so
+--   `INSERT IGNORE` only ever ignores intentional PK duplicates.
+--
+-- VERIFICATION & "TRY BREAKING IT" EXPERIMENTS
+-- --------------------------------------------
+-- 1. Check `COUNT(*)` in `fact_requests` matches `tl_oltp.llm_requests` exactly!
+-- 2. Re-run `05_etl_fact_loads.sql` twice on the same staging batch -> row count
+--    and `SUM(cost_usd)` MUST stay 100% identical.
+-- 3. Advance one draft invoice in `tl_oltp` to `'issued'`, run ETL, verify
+--    `issued_date_key` changed from `0` to today's key and `days_to_issue` populated.
+--    Then mark it `'paid'`, run ETL, verify `paid_date_key` and `days_to_pay` updated!
+--
+-- INTERVIEW TALKING POINT
+-- -----------------------
+-- Explaining why each of the 3 fact types has a DIFFERENT write pattern:
+--   - Transaction fact (`fact_requests`): append-only / deduplicated insert
+--   - Periodic snapshot (`fact_org_budget_daily`): upsert current period, freeze past
+--   - Accumulating snapshot (`fact_invoice_lifecycle`): update-in-place across months
+-- ============================================================================

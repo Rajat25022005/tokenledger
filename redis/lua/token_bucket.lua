@@ -1,0 +1,99 @@
+-- ============================================================================
+-- FILE: redis/lua/token_bucket.lua
+-- PHASE: Weeks 5–6 — Atomic Token-Bucket Rate Limiter (Redis Lua)
+-- LAYER: Redis Write-Path Protection
+-- DEPENDENCIES: app/redis_client.py, app/routes/ingest.py
+-- ============================================================================
+--
+-- GOAL
+-- ----
+-- Implement an **atomic per-API-key token-bucket rate limiter** inside Redis
+-- using Lua so bursty LLM API traffic is throttled in < 1ms with ZERO race
+-- conditions across multiple concurrent FastAPI processes.
+--
+-- WHY LUA (INSTEAD OF PYTHON `GET` -> COMPUTE -> `SET`)?
+-- ------------------------------------------------------
+-- If two API requests for the same `api_key_id` arrive at the same millisecond
+-- on different Uvicorn workers, a non-atomic GET/SET allows both to read
+-- `tokens = 1` and both to pass! Redis executes a Lua script atomically as a
+-- single indivisible command on its single-threaded event loop — eliminating
+-- check-then-act races completely in ONE network round trip!
+--
+-- EXACT SPECIFICATION — KEYS, ARGV, ALGORITHM & RETURN VALUE
+-- ----------------------------------------------------------
+-- Data Structure: Redis Hash stored at `KEYS[1]` (e.g., `tl:rl:key:{api_key_id}`)
+--   Hash fields:
+--     - `tokens` (float string: current available tokens)
+--     - `last_refill_ms` (integer string: Unix epoch milliseconds of last refill)
+--
+-- Input Parameters:
+--   - `KEYS[1]`: rate-limit bucket key for one API key
+--   - `ARGV[1]`: `capacity` (max burst tokens, e.g., 100)
+--   - `ARGV[2]`: `refill_rate_per_sec` (steady refill speed, e.g., 10 tokens/sec)
+--   - `ARGV[3]`: `requested_tokens` (usually `1` for RPM limiting, or estimated
+--                 token weight for TPM limiting!)
+--   - `ARGV[4]`: `now_ms` (optional — OR EVEN BETTER, call Redis's own
+--                 `redis.call('TIME')` inside Lua so distributed API servers
+--                 with slightly skewed clocks NEVER disagree on time!)
+--
+-- Step-by-Step Algorithm to Implement in Lua:
+--   1. Parse numeric args via `tonumber(...)`.
+--   2. Get current server time in milliseconds from `redis.call('TIME')`:
+--      `now_ms = tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)`.
+--   3. Read `HMGET KEYS[1] 'tokens' 'last_refill_ms'`.
+--   4. If key does not exist yet (both nil):
+--      - Initialize `current_tokens = capacity`, `last_refill_ms = now_ms`.
+--      Else:
+--      - `elapsed_ms = math.max(0, now_ms - tonumber(last_refill_ms))`
+--      - `refilled = (elapsed_ms / 1000.0) * refill_rate_per_sec`
+--      - `current_tokens = math.min(capacity, tonumber(stored_tokens) + refilled)`
+--   5. Decision:
+--      - If `current_tokens >= requested_tokens`:
+--        * `allowed = 1`
+--        * `new_tokens = current_tokens - requested_tokens`
+--        * `retry_after_ms = 0`
+--      - Else:
+--        * `allowed = 0`
+--        * `new_tokens = current_tokens` (do NOT deduct!)
+--        * `deficit = requested_tokens - current_tokens`
+--        * `retry_after_ms = math.ceil((deficit / refill_rate_per_sec) * 1000)`
+--   6. Persist state & auto-expire idle buckets (prevent unbounded memory growth!):
+--      - Compute `ttl_sec = math.ceil((capacity / refill_rate_per_sec) * 2) + 10`
+--      - `HSET KEYS[1] 'tokens' tostring(new_tokens) 'last_refill_ms' tostring(now_ms)`
+--      - `EXPIRE KEYS[1] ttl_sec`
+--   7. Return array `{allowed, tostring(math.floor(new_tokens)), retry_after_ms}`.
+--      (Note: Lua floats truncate to integers if returned directly to Redis RESP2;
+--      return floor integer or string if fractional precision matters!)
+--
+-- REDIS LUA GOTCHAS
+-- -----------------
+-- - **RESP2 float truncation**: Redis Lua converts Lua numbers to integers when
+--   returning them to the client (`3.7` becomes `3`). Either `tostring(...)`
+--   floats or return integer `math.floor(new_tokens)` intentionally!
+-- - **Use `EVALSHA` (via `redis_client.register_script`)**, NOT raw `EVAL` on
+--   every HTTP request, so you don't send the Lua source text over the wire on
+--   every single API call!
+-- - **Determinism / `TIME` in Redis 7**: Since Redis 5+, effects replication is
+--   the default (`replicate_commands`), so calling `redis.call('TIME')` inside
+--   Lua is completely legal and avoids multi-node API clock drift!
+-- - **Do NOT reject on `allowed = 0` AND also write `HSET` unnecessarily?**
+--   Actually updating `tokens`/`last_refill_ms` only on `allowed = 1` (or saving
+--   both ways cleanly) avoids pointless writes during a DDoS flood! Think about
+--   skipping `HSET`/`EXPIRE` when `allowed == 0`!
+--
+-- VERIFICATION & "TRY BREAKING IT" EXPERIMENTS
+-- --------------------------------------------
+-- 1. Load with `redis-cli --eval redis/lua/token_bucket.lua tl:rl:test , 5 1 1`.
+-- 2. Call 6 times rapidly within 100ms -> first 5 return `{1, ...}`, 6th MUST
+--    return `{0, 0, retry_after_ms > 0}`!
+-- 3. Sleep 2 seconds and call again -> 2 tokens refilled, returns `{1, ...}`!
+-- 4. Blast 50 concurrent async requests via `httpx`/`asyncio.gather` against
+--    a bucket of `capacity = 10` -> prove EXACTLY 10 succeed and 40 get HTTP 429!
+--
+-- INTERVIEW TALKING POINT
+-- -----------------------
+-- Contrast Token Bucket (allows controlled short bursts up to `capacity` while
+-- enforcing average rate `refill_rate`, O(1) memory per key) vs. Fixed Window
+-- (boundary spike bug: 2x traffic at `:59` + `:00`) vs. Sliding Window Log
+-- (O(N) memory storing every timestamp in a Sorted Set).
+-- ============================================================================

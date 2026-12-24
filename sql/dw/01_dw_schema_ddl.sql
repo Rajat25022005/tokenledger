@@ -1,0 +1,251 @@
+-- ============================================================================
+-- FILE: sql/dw/01_dw_schema_ddl.sql
+-- PHASE: Week 4 — Star-Schema Data Warehouse DDL
+-- LAYER: MySQL 8 DW (`tl_dw` on mysql-dw :3307 — Container 2!)
+-- DEPENDENCIES: Phase 0 (`mysql-dw` healthy), Week 1–3 OLTP complete
+-- ============================================================================
+--
+-- GOAL
+-- ----
+-- Design and create the complete dimensional warehouse `tl_dw` on the second
+-- MySQL 8 container (`mysql-dw`), implementing:
+--   - 4 Conformed Dimensions: `dim_date`, `dim_user`, `dim_api_key`, `dim_status`
+--   - 2 SCD Type 2 Dimensions: `dim_model`, `dim_org`
+--   - ALL 3 Kimball Fact Table Types:
+--       1. `fact_requests` (Transaction Fact, RANGE COLUMNS partitioned by month!)
+--       2. `fact_org_budget_daily` (Periodic Snapshot Fact)
+--       3. `fact_invoice_lifecycle` (Accumulating Snapshot Fact)
+--   - 1 Pre-Aggregated Summary Table: `agg_daily_org_model` (MySQL's MV replacement)
+--   - 2 ETL Control Tables: `etl_run_log`, `etl_watermarks`
+--
+-- EXACT SPECIFICATION — TABLES TO CREATE IN `tl_dw`
+-- -------------------------------------------------
+-- Create database `tl_dw` (utf8mb4) and `USE tl_dw;`.
+--
+-- === PART A: CONFORMED DIMENSIONS ===
+--
+-- 1. `dim_date` (Smart Integer Key `YYYYMMDD`, e.g., 20260115; NO AUTO_INCREMENT!)
+--    - `date_key` (INT UNSIGNED, PK — e.g., 20260115; plus reserve `0` or `19000101`
+--      for "Not Yet Occurred" / Unknown milestone dates in `fact_invoice_lifecycle`!)
+--    - `full_date` (DATE, NOT NULL, UNIQUE)
+--    - `year_num` (SMALLINT UNSIGNED), `quarter_num` (TINYINT UNSIGNED),
+--      `month_num` (TINYINT UNSIGNED), `month_name` (VARCHAR(12)),
+--      `year_month_str` (CHAR(7) — '2026-01'), `iso_week_num` (TINYINT UNSIGNED),
+--      `day_of_month` (TINYINT UNSIGNED), `day_of_week` (TINYINT UNSIGNED),
+--      `day_name` (VARCHAR(12)), `is_weekend` (TINYINT(1)),
+--      `is_month_start` (TINYINT(1)), `is_month_end` (TINYINT(1)).
+--
+-- 2. `dim_status` (Conformed Dimension)
+--    - `status_sk` (SMALLINT UNSIGNED, PK, AUTO_INCREMENT)
+--    - `status_id` (TINYINT UNSIGNED, NOT NULL, UNIQUE — OLTP natural key)
+--    - `status_code` (VARCHAR(32), NOT NULL)
+--    - `is_billable` (TINYINT(1), NOT NULL)
+--    - `is_error` (TINYINT(1), NOT NULL)
+--
+-- 3. `dim_user` (Type 1 Conformed Dimension)
+--    - `user_sk` (BIGINT UNSIGNED, PK, AUTO_INCREMENT)
+--    - `user_id` (BIGINT UNSIGNED, NOT NULL, UNIQUE — natural key)
+--    - `org_id` (BIGINT UNSIGNED, NOT NULL)
+--    - `email` (VARCHAR(255), NOT NULL)
+--    - `full_name` (VARCHAR(120), NOT NULL)
+--    - `role` (VARCHAR(24), NOT NULL)
+--    - `is_active` (TINYINT(1), NOT NULL)
+--    - `user_created_date` (DATE, NOT NULL — useful for user acquisition cohorts!)
+--    - `row_hash` (CHAR(64), NOT NULL), `dw_updated_at` (DATETIME(3))
+--
+-- 4. `dim_api_key` (Type 1 Conformed Dimension)
+--    - `api_key_sk` (BIGINT UNSIGNED, PK, AUTO_INCREMENT)
+--    - `api_key_id` (BIGINT UNSIGNED, NOT NULL, UNIQUE — natural key)
+--    - `org_id` (BIGINT UNSIGNED, NOT NULL)
+--    - `key_prefix` (CHAR(12), NOT NULL)
+--    - `label` (VARCHAR(80), NOT NULL)
+--    - `environment` (VARCHAR(16), NOT NULL)
+--    - `is_revoked` (TINYINT(1), NOT NULL)
+--    - `row_hash` (CHAR(64), NOT NULL), `dw_updated_at` (DATETIME(3))
+--
+-- === PART B: SCD TYPE 2 DIMENSIONS (HISTORICAL ACCURACY!) ===
+--
+-- 5. `dim_model` (SCD Type 2 — tracks price & tier changes over time)
+--    - `model_sk` (INT UNSIGNED, PK, AUTO_INCREMENT — SURROGATE KEY!)
+--    - `model_id` (SMALLINT UNSIGNED, NOT NULL — natural key, NOT unique because
+--      multiple historical versions share the same `model_id`!)
+--    - `provider` (VARCHAR(40), NOT NULL)
+--    - `model_code` (VARCHAR(80), NOT NULL)
+--    - `model_family` (VARCHAR(40), NOT NULL)
+--    - `context_window` (INT UNSIGNED, NOT NULL)
+--    - `input_price_per_1m_usd` (DECIMAL(10,4), NOT NULL — SCD2 tracked!)
+--    - `output_price_per_1m_usd` (DECIMAL(10,4), NOT NULL — SCD2 tracked!)
+--    - `cached_input_price_per_1m_usd` (DECIMAL(10,4), NOT NULL — SCD2 tracked!)
+--    - `is_active` (TINYINT(1), NOT NULL)
+--    - SCD2 metadata columns:
+--      * `row_hash` (CHAR(64), NOT NULL — SHA-256 of tracked SCD2 attributes)
+--      * `effective_from` (DATETIME(3), NOT NULL)
+--      * `effective_to` (DATETIME(3), NOT NULL — use '9999-12-31 23:59:59.999' for current!)
+--      * `is_current` (TINYINT(1), NOT NULL, DEFAULT 1)
+--    - Indexes:
+--      * `(model_id, is_current)` — fast current-row lookup during ETL
+--      * `(model_id, effective_from, effective_to)` — fast point-in-time fact join!
+--
+-- 6. `dim_org` (SCD Type 2 — tracks plan-tier upgrades/downgrades & team moves!)
+--    - `org_sk` (BIGINT UNSIGNED, PK, AUTO_INCREMENT — SURROGATE KEY!)
+--    - `org_id` (BIGINT UNSIGNED, NOT NULL — natural key)
+--    - `parent_org_id` (BIGINT UNSIGNED, NULL — SCD2 tracked: team moves!)
+--    - `root_org_id` (BIGINT UNSIGNED, NOT NULL — denormalized root enterprise ID!)
+--    - `org_depth` (TINYINT UNSIGNED, NOT NULL — 0=root, 1=dept, 2=team)
+--    - `org_path` (VARCHAR(500), NOT NULL — denormalized hierarchy breadcrumb!)
+--    - `org_slug` (VARCHAR(80), NOT NULL)
+--    - `org_name` (VARCHAR(120), NOT NULL)
+--    - `plan_code` (VARCHAR(32), NOT NULL — denormalized from OLTP `plans`, SCD2 tracked!)
+--    - `plan_name` (VARCHAR(64), NOT NULL)
+--    - `monthly_base_fee_usd` (DECIMAL(10,2), NOT NULL)
+--    - `monthly_budget_usd` (DECIMAL(12,2), NOT NULL — SCD2 tracked!)
+--    - `industry` (VARCHAR(64), NULL), `country_code` (CHAR(2), NOT NULL)
+--    - `org_created_date` (DATE, NOT NULL — essential for Week 5 cohort retention!)
+--    - `is_active` (TINYINT(1), NOT NULL)
+--    - SCD2 metadata: `row_hash` (CHAR(64)), `effective_from` (DATETIME(3)),
+--      `effective_to` (DATETIME(3)), `is_current` (TINYINT(1))
+--    - Indexes: `(org_id, is_current)` and `(org_id, effective_from, effective_to)`.
+--
+-- === PART C: ALL THREE KIMBALL FACT TABLE TYPES ===
+--
+-- 7. `fact_requests` (TYPE 1: TRANSACTION FACT — PARTITIONED!)
+--    - Grain: EXACTLY ONE LLM API request.
+--    - Surrogate / Degenerate Keys:
+--      * `request_id` (BIGINT UNSIGNED, NOT NULL — degenerate natural key from OLTP)
+--      * `request_date` (DATE, NOT NULL — PARTITIONING KEY!)
+--      * `date_key` (INT UNSIGNED, NOT NULL — FK-by-convention to `dim_date.date_key`)
+--      * `org_sk` (BIGINT UNSIGNED, NOT NULL — point-in-time `dim_org.org_sk`!)
+--      * `model_sk` (INT UNSIGNED, NOT NULL — point-in-time `dim_model.model_sk`!)
+--      * `user_sk` (BIGINT UNSIGNED, NOT NULL)
+--      * `api_key_sk` (BIGINT UNSIGNED, NOT NULL)
+--      * `status_sk` (SMALLINT UNSIGNED, NOT NULL)
+--      * `region` (VARCHAR(32), NOT NULL — extracted from OLTP JSON `metadata`!)
+--      * `requested_at` (DATETIME(3), NOT NULL)
+--    - Measures (Additive & Semi-Additive/Non-Additive):
+--      * `prompt_tokens` (INT UNSIGNED, NOT NULL)
+--      * `completion_tokens` (INT UNSIGNED, NOT NULL)
+--      * `cached_tokens` (INT UNSIGNED, NOT NULL)
+--      * `total_tokens` (INT UNSIGNED, NOT NULL)
+--      * `cost_usd` (DECIMAL(12,6), NOT NULL)
+--      * `latency_ms` (INT UNSIGNED, NOT NULL)
+--      * `cache_hit` (TINYINT(1), NOT NULL)
+--    - PRIMARY KEY & PARTITIONING (CRITICAL MYSQL 8 RULES!):
+--      * `PRIMARY KEY (request_id, request_date)` — partition column `request_date`
+--        MUST be part of the Primary Key AND every Unique Key!
+--      * NO `FOREIGN KEY` clauses on `fact_requests` — MySQL 8 explicitly
+--        FORBIDS foreign keys on partitioned tables (Error 1506)! Referential
+--        integrity is enforced instead by `sql/dw/07_data_quality_checks.sql`!
+--      * Partition by **`RANGE COLUMNS(request_date)`** with monthly partitions
+--        covering your entire synthetic date range (e.g., `p_2025_01` through
+--        `p_2026_12` + `p_max VALUES LESS THAN (MAXVALUE)`).
+--    - Analytical Indexes on `fact_requests`:
+--      * `(date_key, org_sk, model_sk)`
+--      * `(org_sk, request_date)`
+--      * `(model_sk, request_date)`
+--
+-- 8. `fact_org_budget_daily` (TYPE 2: PERIODIC SNAPSHOT FACT)
+--    - Grain: ONE organization × ONE calendar day.
+--    - Keys:
+--      * `date_key` (INT UNSIGNED, NOT NULL, FK -> dim_date.date_key)
+--      * `org_sk` (BIGINT UNSIGNED, NOT NULL, FK -> dim_org.org_sk)
+--      * `org_id` (BIGINT UNSIGNED, NOT NULL — natural key for easy cross-SCD2 trending)
+--      * `PRIMARY KEY (date_key, org_id)`
+--    - Measures:
+--      * `daily_budget_usd` (DECIMAL(12,2), NOT NULL — semi-additive across time!)
+--      * `daily_spend_usd` (DECIMAL(12,6), NOT NULL — additive)
+--      * `remaining_budget_usd` (DECIMAL(12,6), NOT NULL)
+--      * `utilization_pct` (DECIMAL(8,2), NOT NULL)
+--      * `request_count` (INT UNSIGNED, NOT NULL)
+--      * `is_over_budget` (TINYINT(1), NOT NULL)
+--      * `dw_loaded_at` (DATETIME(3))
+--
+-- 9. `fact_invoice_lifecycle` (TYPE 3: ACCUMULATING SNAPSHOT FACT)
+--    - Grain: ONE monthly invoice, UPDATED IN PLACE as it moves through stages!
+--    - Keys & Role-Playing Date Dimensions:
+--      * `invoice_id` (BIGINT UNSIGNED, PK — natural degenerate key)
+--      * `invoice_number` (VARCHAR(40), NOT NULL, UNIQUE)
+--      * `org_sk` (BIGINT UNSIGNED, NOT NULL, FK -> dim_org.org_sk)
+--      * `billing_month_date_key` (INT UNSIGNED, NOT NULL, FK -> dim_date.date_key)
+--      * `created_date_key` (INT UNSIGNED, NOT NULL, FK -> dim_date.date_key)
+--      * `issued_date_key` (INT UNSIGNED, NOT NULL — `0` sentinel until issued!)
+--      * `due_date_key` (INT UNSIGNED, NOT NULL — `0` sentinel until issued!)
+--      * `paid_date_key` (INT UNSIGNED, NOT NULL — `0` sentinel until paid!)
+--    - Lifecycle Status & Lag Measures:
+--      * `current_status` (VARCHAR(16), NOT NULL)
+--      * `subtotal_usd`, `tax_usd`, `total_usd` (DECIMAL(14,2))
+--      * `days_to_issue` (INT, NULL — DATEDIFF(issued_at, created_at))
+--      * `days_to_pay` (INT, NULL — DATEDIFF(paid_at, issued_at))
+--      * `is_paid_late` (TINYINT(1), NOT NULL, DEFAULT 0)
+--      * `dw_updated_at` (DATETIME(3))
+--
+-- === PART D: SUMMARY TABLE (MYSQL'S MATERIALIZED VIEW SUBSTITUTE) ===
+--
+-- 10. `agg_daily_org_model`
+--     - Grain: 1 `date_key` × 1 `org_sk` × 1 `model_sk` × 1 `status_sk`.
+--     - Primary Key: `(date_key, org_sk, model_sk, status_sk)`.
+--     - Pre-aggregated Measures:
+--       * `request_count` (BIGINT UNSIGNED)
+--       * `cache_hit_count` (BIGINT UNSIGNED)
+--       * `prompt_tokens` (BIGINT UNSIGNED)
+--       * `completion_tokens` (BIGINT UNSIGNED)
+--       * `cached_tokens` (BIGINT UNSIGNED)
+--       * `total_cost_usd` (DECIMAL(16,6))
+--       * `total_latency_ms` (BIGINT UNSIGNED — store SUM + COUNT so you can compute
+--         weighted average latency cleanly across multi-day rollups! Never average averages!)
+--       * `max_latency_ms` (INT UNSIGNED)
+--       * `refreshed_at` (DATETIME(3))
+--     - Indexes: `(org_sk, date_key)`, `(model_sk, date_key)`.
+--
+-- === PART E: ETL CONTROL & OBSERVABILITY TABLES ===
+--
+-- 11. `etl_watermarks`
+--     - `pipeline_name` (VARCHAR(64), PK — e.g., 'fact_requests', 'dim_org', 'dim_model', 'fact_invoices', 'fact_budgets')
+--     - `last_watermark_ts` (DATETIME(3), NOT NULL)
+--     - `last_watermark_id` (BIGINT UNSIGNED, NOT NULL, DEFAULT 0)
+--     - `updated_at` (DATETIME(3), NOT NULL)
+--
+-- 12. `etl_run_log`
+--     - `run_id` (BIGINT UNSIGNED, PK, AUTO_INCREMENT)
+--     - `started_at` (DATETIME(3), NOT NULL)
+--     - `finished_at` (DATETIME(3), NULL)
+--     - `status` (VARCHAR(16), NOT NULL — 'running','success','failed','dq_failed')
+--     - `rows_extracted_requests` (BIGINT UNSIGNED, DEFAULT 0)
+--     - `rows_loaded_requests` (BIGINT UNSIGNED, DEFAULT 0)
+--     - `dim_org_versions_added` (INT UNSIGNED, DEFAULT 0)
+--     - `dim_model_versions_added` (INT UNSIGNED, DEFAULT 0)
+--     - `dq_passed` (TINYINT(1), NULL)
+--     - `cache_version_bumped_to` (BIGINT UNSIGNED, NULL)
+--     - `error_message` (TEXT, NULL)
+--
+-- MYSQL 8 GOTCHAS
+-- ---------------
+-- - **Partitioning + Foreign Keys**: Attempting to add a `FOREIGN KEY` on
+--   `fact_requests` fails with `ERROR 1506 (HY000): Foreign keys are not yet
+--   supported in conjunction with partitioning`. Document this explicitly in
+--   `docs/mysql_vs_postgres_notes.md`!
+-- - **Partitioning + Primary Key**: If you define `PRIMARY KEY (request_id)`
+--   without `request_date`, MySQL fails with `ERROR 1503: A PRIMARY KEY must
+--   include all columns in the table's partitioning function`.
+-- - **Why `RANGE COLUMNS(request_date)` instead of `RANGE(TO_DAYS(request_date))`?**
+--   `RANGE COLUMNS` accepts literal date strings like `'2026-02-01'`, supports
+--   direct partition pruning on `request_date >= '2026-01-01'`, and is cleaner to read!
+-- - **Never store `avg_latency_ms` alone in `agg_daily_org_model`**: Averages are
+--   NOT additive across days! Store `total_latency_ms` and `request_count` so any
+--   monthly/quarterly rollup computes exact `SUM(total_latency_ms) / SUM(request_count)`.
+--
+-- VERIFICATION CHECKLIST
+-- ----------------------
+-- - Run `SHOW TABLES FROM tl_dw;` -> 12 DW tables present.
+-- - Run `SELECT PARTITION_NAME, PARTITION_DESCRIPTION FROM information_schema.PARTITIONS
+--   WHERE TABLE_SCHEMA = 'tl_dw' AND TABLE_NAME = 'fact_requests';` -> verify all
+--   monthly partitions + `p_max` exist.
+-- - Run `EXPLAIN SELECT COUNT(*) FROM fact_requests WHERE request_date >= '2026-01-01'
+--   AND request_date < '2026-02-01';` -> verify the `partitions` column lists ONLY `p_2026_01`!
+--
+-- INTERVIEW TALKING POINTS
+-- ------------------------
+-- - Covering Transaction + Periodic Snapshot + Accumulating Snapshot facts in one
+--   schema shows mastery of Kimball dimensional modeling beyond basic star schemas.
+-- - Storing additive numerator/denominator (`total_latency_ms` + `request_count`)
+--   in summary tables prevents the classic "average of averages" BI bug.
+-- ============================================================================

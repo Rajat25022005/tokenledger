@@ -1,0 +1,95 @@
+-- ============================================================================
+-- FILE: sql/oltp/08_triggers_procs_events.sql
+-- PHASE: Week 2 — Intermediate OLTP SQL (Triggers, Stored Procedures, Events)
+-- LAYER: MySQL 8 OLTP (`tl_oltp`)
+-- DEPENDENCIES: sql/oltp/07_transactions_and_upsert.sql,
+--               infra/mysql_oltp/my.cnf (`event_scheduler = ON`)
+-- ============================================================================
+--
+-- GOAL
+-- ----
+-- Automate audit capture, atomic monthly invoice generation, and scheduled
+-- database housekeeping natively inside MySQL 8 using Triggers, Stored
+-- Procedures, and the MySQL Event Scheduler.
+--
+-- EXACT SPECIFICATION — OBJECTS TO CREATE
+-- ---------------------------------------
+-- Remember to switch statement delimiter (`DELIMITER $$` ... `DELIMITER ;`)
+-- around multi-statement trigger/procedure/event bodies!
+--
+-- 1. Trigger 1: `trg_organizations_after_update_audit` (`AFTER UPDATE ON organizations`)
+--    - Purpose: Whenever `plan_id` OR `parent_org_id` changes on an org (the
+--      exact attributes tracked by `tl_dw.dim_org` SCD Type 2!), insert a row
+--      into `audit_events` using `JSON_OBJECT(...)` for `old_payload` and
+--      `new_payload`.
+--    - Do NOT fire an audit insert if unrelated columns (e.g., `billing_email`)
+--      changed without affecting `plan_id` or `parent_org_id`!
+--    - Note: Handle `NULL`-safe comparison (`NOT (OLD.parent_org_id <=> NEW.parent_org_id)`)
+--      because `NULL != 5` evaluates to `UNKNOWN`, not `TRUE`!
+--
+-- 2. Trigger 2: `trg_models_after_update_pricing` (`AFTER UPDATE ON models`)
+--    - Purpose: Whenever `input_price_per_1m_usd`, `output_price_per_1m_usd`,
+--      or `cached_input_price_per_1m_usd` changes on `models`:
+--      a) Close the current open row in `model_pricing_history` (`effective_to = NOW(3)`
+--         WHERE `model_id = NEW.model_id AND effective_to IS NULL`).
+--      b) Insert the new open row in `model_pricing_history` (`effective_from = NOW(3)`,
+--         `effective_to = NULL`).
+--      c) Insert a `'price_changed'` record into `audit_events`.
+--
+-- 3. Stored Procedure: `sp_generate_org_invoice(IN p_org_id BIGINT UNSIGNED, IN p_billing_month DATE, OUT p_invoice_id BIGINT UNSIGNED)`
+--    - Purpose: Atomically calculate and create a monthly invoice + line items
+--      for one org for `p_billing_month` (e.g., `'2026-01-01'`).
+--    - Requirements:
+--      a) Declare an `EXIT HANDLER FOR SQLEXCEPTION` that executes `ROLLBACK`
+--         and `RESIGNAL`s the error so partial invoices are never committed!
+--      b) Validate inputs (org exists; invoice for `(p_org_id, month_start, month_end)`
+--         doesn't already exist).
+--      c) Wrap in `START TRANSACTION; ... COMMIT;`:
+--         - Insert header row into `invoices` (`status = 'issued'`, `issued_at = NOW(3)`,
+--           `due_at = DATE_ADD(NOW(3), INTERVAL 30 DAY)`).
+--         - Capture `LAST_INSERT_ID()` into `p_invoice_id`.
+--         - Insert base plan fee line item into `invoice_line_items`.
+--         - Insert per-model usage line items aggregated from `llm_requests`
+--           (only billable statuses where `status_id = 1` and `cache_hit = 0`)
+--           for `[month_start, next_month_start)`.
+--         - Compute subtotal, tax (e.g., 0% or configurable rate), and total,
+--           and update the `invoices` header row.
+--
+-- 4. MySQL Event Scheduler Jobs (ensure `SHOW VARIABLES LIKE 'event_scheduler';` is ON):
+--    - Event 1: `evt_reclaim_stale_invoice_jobs` (runs `EVERY 5 MINUTE`)
+--      * Resets `invoice_jobs` stuck in `status = 'processing'` with
+--        `locked_at < NOW(3) - INTERVAL 10 MINUTE` back to `status = 'pending'`,
+--        incrementing `attempts` and setting `run_after = NOW(3) + INTERVAL (attempts * 2) MINUTE`.
+--        (Handles crashed workers cleanly!)
+--    - Event 2: `evt_seed_daily_budgets` (runs `EVERY 1 DAY` at 00:01 UTC)
+--      * Pre-inserts today's `org_daily_budgets` rows (`INSERT IGNORE`) for all
+--        active orgs using each org's plan default daily budget limit.
+--
+-- MYSQL 8 GOTCHAS
+-- ---------------
+-- - Always use the NULL-safe equality operator `<=>` inside triggers when
+--   comparing nullable columns like `OLD.parent_org_id <=> NEW.parent_org_id`!
+-- - A trigger in MySQL CANNOT modify the same table that fired it (Error 1442:
+--   "Can't update table in stored function/trigger because it is already used").
+--   Updating a *different* table (`audit_events` or `model_pricing_history`) IS allowed.
+-- - Triggers run inside the same transaction as the triggering `UPDATE` — if the
+--   outer transaction rolls back, the audit row rolls back too (zero phantom audits!).
+-- - Stored procedure performance note: keep business logic light and set-based
+--   (never loop row-by-row over 10M requests with a cursor!).
+--
+-- VERIFICATION & "TRY BREAKING IT" EXPERIMENTS
+-- --------------------------------------------
+-- 1. Update one org's `plan_id` and confirm `audit_events` captures old & new JSON.
+-- 2. Update `billing_email` only and confirm NO audit row is inserted.
+-- 3. Update a model's `input_price_per_1m_usd` and confirm `model_pricing_history`
+--    has the old window closed and a new open window inserted.
+-- 4. Call `sp_generate_org_invoice` for an org/month, verify `invoices` and
+--    `invoice_line_items` totals match `SUM(cost_usd)` from `llm_requests`.
+-- 5. Inspect active events via `SHOW EVENTS FROM tl_oltp;` and `information_schema.EVENTS`.
+--
+-- INTERVIEW TALKING POINT
+-- -----------------------
+-- Triggers guarantee transactional consistency for audit/pricing history even
+-- when ad-hoc admin scripts touch the DB, while the Event Scheduler replaces
+-- fragile cron wrappers for small DB-local maintenance like stale lock recovery.
+-- ============================================================================

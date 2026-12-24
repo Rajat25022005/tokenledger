@@ -1,0 +1,71 @@
+-- ============================================================================
+-- FILE: sql/analytics/01_rollup_and_grouping.sql
+-- PHASE: Week 5 — Analytical SQL (`WITH ROLLUP`, `GROUPING()`, Emulating CUBE/GROUPING SETS)
+-- LAYER: MySQL 8 DW (`tl_dw`)
+-- DEPENDENCIES: sql/dw/06_etl_summary_tables.sql (`agg_daily_org_model` & `fact_requests` populated)
+-- ============================================================================
+--
+-- GOAL
+-- ----
+-- Master multi-level hierarchical subtotals and grand totals in MySQL 8 using
+-- `GROUP BY ... WITH ROLLUP` and `GROUPING()`, and engineer clean `UNION ALL`
+-- equivalents for PostgreSQL's `GROUPING SETS` and `CUBE` (which MySQL 8 lacks!).
+--
+-- EXACT SPECIFICATION — ANALYTICAL QUERIES TO WRITE (FEEDS CATALOG Q46–Q49)
+-- -------------------------------------------------------------------------
+--
+-- Query 1: Executive Revenue Rollup (`WITH ROLLUP` + `GROUPING()`)
+--   - Source: `agg_daily_org_model` joined with `dim_date`, `dim_org`, `dim_model`.
+--   - Hierarchy: `GROUP BY dd.year_num, dd.quarter_num, do.plan_code, dm.provider WITH ROLLUP`.
+--   - Measures: total requests, total tokens, total cost USD, weighted average
+--     latency (`SUM(total_latency_ms) / SUM(request_count)`), cache hit rate.
+--   - **CRITICAL**: Use MySQL 8's `GROUPING(col)` function (returns `1` for a
+--     super-aggregate subtotal row, `0` for a real data row!) to replace subtotal
+--     NULLs with readable labels (`'ALL PROVIDERS'`, `'ALL PLANS'`, `'GRAND TOTAL'`)
+--     without confusing them with legitimate NULL dimension values (like `industry IS NULL`)!
+--
+-- Query 2: Emulating `GROUPING SETS` via `UNION ALL` (MySQL vs. Postgres!)
+--   - Business ask: Return in ONE result set the monthly spend grouped by:
+--     (a) `(year_month_str, plan_code)` — ignoring provider
+--     (b) `(year_month_str, provider)` — ignoring plan
+--     (c) `(year_month_str)` — monthly grand total
+--   - Notice why `WITH ROLLUP` alone CANNOT produce both `(month, plan)` and
+--     `(month, provider)` in one pass (`ROLLUP` only drops columns right-to-left!).
+--   - Implement cleanly with a base CTE reading `agg_daily_org_model` ONCE, then
+--     3 `UNION ALL` branches with an explicit `grouping_level` label column!
+--
+-- Query 3: Emulating a 2D `CUBE` (`(plan_code, model_family)`) via `UNION ALL`
+--   - Produce all 4 combinations: `(plan, family)`, `(plan, ALL)`, `(ALL, family)`,
+--     `(ALL, ALL)` in one query using a single pre-aggregated CTE + `UNION ALL`.
+--
+-- Query 4: SCD Type 2 Historical Revenue Proof Query
+--   - For a model whose price changed mid-year, aggregate revenue from
+--     `fact_requests` joined to `dim_model` grouped by `(dm.model_code,
+--     dm.input_price_per_1m_usd, dm.effective_from, dm.effective_to) WITH ROLLUP`.
+--   - Prove that pre-cut requests link to the old `model_sk` price and post-cut
+--     requests link to the new `model_sk` price, while the subtotal rolls up total
+--     model revenue cleanly!
+--
+-- MYSQL 8 GOTCHAS
+-- ---------------
+-- - MySQL 8.0.12+ finally allows `ORDER BY` together with `GROUP BY ... WITH ROLLUP`
+--   (older MySQL 5.7 threw an error!). Still, be deliberate: sort `GROUPING(col)`
+--   first (or last) so subtotal rows stay at the bottom of each group!
+-- - `IFNULL(industry, 'ALL')` WITHOUT `GROUPING(industry)` is a classic bug:
+--   it silently merges orgs whose `industry` is genuinely NULL into the subtotal row!
+--   Always check `CASE WHEN GROUPING(industry) = 1 THEN 'ALL' ELSE COALESCE(industry, 'Unspecified') END`.
+-- - Document the `WITH ROLLUP` + `UNION ALL` vs. Postgres `CUBE`/`GROUPING SETS`
+--   comparison in `docs/mysql_vs_postgres_notes.md`.
+--
+-- VERIFICATION CHECKLIST
+-- ----------------------
+-- - Verify the grand-total row of Query 1 (`GROUPING(year_num) = 1`) equals
+--   `SELECT SUM(total_cost_usd) FROM agg_daily_org_model;` to the exact cent.
+-- - Verify `EXPLAIN` on Query 1–3 uses `agg_daily_org_model` and finishes in < 50ms.
+--
+-- INTERVIEW TALKING POINT
+-- -----------------------
+-- Explaining why `GROUPING()` exists (disambiguating real NULLs from super-aggregate
+-- NULLs) and knowing how to replicate `GROUPING SETS` / `CUBE` cleanly in MySQL 8
+-- with a shared CTE + `UNION ALL` (scanning the base table minimally).
+-- ============================================================================

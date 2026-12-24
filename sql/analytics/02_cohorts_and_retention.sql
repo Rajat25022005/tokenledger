@@ -1,0 +1,75 @@
+-- ============================================================================
+-- FILE: sql/analytics/02_cohorts_and_retention.sql
+-- PHASE: Week 5 — Analytical SQL (Cohort Retention & Net Dollar Retention)
+-- LAYER: MySQL 8 DW (`tl_dw`)
+-- DEPENDENCIES: sql/dw/06_etl_summary_tables.sql
+-- ============================================================================
+--
+-- GOAL
+-- ----
+-- Build classic SaaS/AI-platform retention analytics on `tl_dw`:
+--   1. Monthly Organization Logo Retention Cohort Matrix (Months 0, 1, 2, ..., 12)
+--   2. Monthly Net Dollar Retention (NDR / NRR) by Cohort & Plan Tier
+--   3. Weekly Active User (WAU) Retention Cohort from `fact_requests` + `dim_user`
+--
+-- EXACT SPECIFICATION — ANALYTICAL QUERIES TO WRITE (FEEDS CATALOG Q50–Q52)
+-- -------------------------------------------------------------------------
+--
+-- Query 1: Monthly Organization Logo Retention Matrix
+--   - Cohort definition: Group each org (`org_id` — NOT `org_sk`! Why? See Gotchas!)
+--     by its acquisition month `cohort_month = DATE_FORMAT(org_created_date, '%Y-%m-01')`
+--     (or its first active billable month from `agg_daily_org_model`).
+--   - CTE 1 (`org_activity`): distinct `(org_id, activity_month)` where monthly
+--     billable `request_count > 0`.
+--   - CTE 2 (`cohort_sizes`): `COUNT(DISTINCT org_id)` per `cohort_month` at month 0.
+--   - CTE 3 (`retention_long`): compute `months_since_signup = TIMESTAMPDIFF(MONTH,
+--     cohort_month, activity_month)` and count active retained orgs per
+--     `(cohort_month, months_since_signup)`.
+--   - Final SELECT: calculate `retention_pct = ROUND(100.0 * active_orgs / cohort_size, 2)`
+--     AND pivot `months_since_signup` (M0, M1, M2, M3, M6, M12) into a readable
+--     horizontal cohort triangle using conditional aggregation (`MAX(CASE WHEN ...)`).
+--
+-- Query 2: Net Dollar Retention (NDR) by Acquisition Cohort
+--   - Why SaaS founders care more about NDR than logo retention: even if 10% of
+--     free/small orgs churn, if remaining enterprise orgs expand token spend by
+--     30%, NDR exceeds 100% (e.g., 117%)!
+--   - CTE 1: Compute each cohort's baseline Month-0 (or Month-1 full month) spend
+--     `cohort_base_spend`.
+--   - CTE 2: Compute each cohort's total spend at `months_since_signup = 0, 1, 2, ...`
+--   - Final SELECT: `ndr_pct = ROUND(100.0 * month_n_spend / cohort_base_spend, 2)`
+--     pivoted across M0..M12.
+--   - Bonus slice: Break out expansion vs. contraction vs. churned orgs between
+--     two consecutive months (`LAG` on monthly org spend).
+--
+-- Query 3: User-Level Weekly Cohort Retention (from `fact_requests` + `dim_user`)
+--   - Because `agg_daily_org_model` is at `(date, org, model)` grain (no `user_sk`),
+--     this query deliberately targets `fact_requests` (with partition pruning on
+--     last 90 days of `request_date`!) joined to `dim_user`.
+--   - Compute weekly active user retention across Weeks 0..8.
+--
+-- MYSQL 8 & DIMENSIONAL MODELING GOTCHA (HUGE INTERVIEW CATCH!)
+-- -------------------------------------------------------------
+-- - **NEVER group cohorts by `org_sk`!**
+--   Because `dim_org` is an SCD Type 2 dimension, when Acme Corp upgrades from
+--   `pro` to `team` in Month 3, it gets a NEW `org_sk`! If you count
+--   `COUNT(DISTINCT org_sk)` or track retention by `org_sk`, Acme will look like
+--   it CHURNED in Month 3 and a brand-new org appeared!
+--   ALWAYS join `agg_daily_org_model` to `dim_org` and group cohorts by the
+--   durable natural key `dim_org.org_id`!
+-- - `TIMESTAMPDIFF(MONTH, '2025-01-31', '2025-02-28')` returns `0` (not `1`)!
+--   ALWAYS normalize both dates to the 1st of the month (`DATE_FORMAT(d, '%Y-%m-01')`)
+--   before calling `TIMESTAMPDIFF(MONTH, ...)`!
+--
+-- VERIFICATION CHECKLIST
+-- ----------------------
+-- - Verify Month 0 (`months_since_signup = 0`) logo retention is `100.00%` for
+--   every active cohort (if using first-active-month definition) and never > 100%.
+-- - Verify that an org with 2 SCD2 versions in `dim_org` is counted ONCE (not
+--   twice!) in `cohort_size` and retains continuously across its plan upgrade!
+--
+-- INTERVIEW TALKING POINT
+-- -----------------------
+-- Catching the SCD2 `org_sk` vs. `org_id` trap in retention queries (where
+-- upgrading customers accidentally register as churned!) is one of the sharpest
+-- real-world dimensional-modeling insights you can bring up in an interview.
+-- ============================================================================

@@ -1,0 +1,77 @@
+-- ============================================================================
+-- FILE: benchmarks/queries.sql
+-- PHASE: Week 6 — Benchmark Query Suite (Apples-to-Apples Across 4 Setups)
+-- LAYER: Benchmark Specification (OLTP vs. Star Schema vs. Summary Table vs. Redis)
+-- DEPENDENCIES: Week 1–5 complete with 5M–10M rows in BOTH `tl_oltp` and `tl_dw`!
+-- ============================================================================
+--
+-- GOAL
+-- ----
+-- Define the EXACT set of 6 representative dashboard queries — written in 3
+-- semantically equivalent SQL versions so `benchmarks/run_benchmark.py` can
+-- measure identical business answers across all 4 architectural setups at
+-- 5M–10M fact rows:
+--   Setup 1: Raw OLTP (`tl_oltp` — normalized 3NF tables)
+--   Setup 2: Star Schema (`tl_dw` — `fact_requests` partitioned + dims)
+--   Setup 3: Star Schema + Summary Table (`tl_dw` — `agg_daily_org_model` + dims)
+--   Setup 4: Star Schema + Summary Table + Redis Cache-Aside (`GET /v1/dashboard/...`
+--            or direct Redis cache-aside lookup)
+--
+-- FAIRNESS RULES (NON-NEGOTIABLE FOR A CREDIBLE PORTFOLIO BENCHMARK!)
+-- -------------------------------------------------------------------
+-- 1. IDENTICAL RESULTS: Before timing any query, assert that Setup 1, Setup 2,
+--    Setup 3, and Setup 4 return the EXACT SAME totals (within $0.01 rounding)
+--    and row counts! Benchmarking a broken/mismatched query invalidates the report.
+-- 2. IDENTICAL HARDWARE & BUFFER POOLS: `mysql-oltp` and `mysql-dw` MUST have
+--    the same `innodb_buffer_pool_size` and run on the same machine.
+-- 3. PARAMETERIZED VARIETY: Rotate parameters (e.g., 10 different org IDs or
+--    date ranges) during warm runs so you measure realistic dashboard workloads
+--    (while also reporting cold-buffer vs. warm-buffer and cache-hit-ratio!).
+--
+-- EXACT SPECIFICATION — 6 BENCHMARK QUERIES TO AUTHOR (3 SQL VARIANTS EACH)
+-- -------------------------------------------------------------------------
+-- Label each query cleanly (e.g., `-- [Q1_OLTP]`, `-- [Q1_STAR]`, `-- [Q1_AGG]`)
+-- so `benchmarks/run_benchmark.py` can parse or import them cleanly:
+--
+-- Q1: 90-Day Daily Spend & Token Trend for a Single High-Volume Org (Customer Dashboard Hero Chart)
+--   - Business output: `(day, total_requests, total_tokens, total_cost_usd, cache_hit_rate, avg_latency_ms)`
+--   - Setup 1 (`tl_oltp`): Scans `llm_requests` for `(org_id, 90-day range)` + `request_statuses`.
+--   - Setup 2 (`tl_dw` star): Scans `fact_requests` (pruned to 3 monthly partitions!) + `dim_org` + `dim_date`.
+--   - Setup 3 (`tl_dw` agg): Scans `agg_daily_org_model` (only ~90 × 10 = ~900 rows!) + `dim_org` + `dim_date`.
+--
+-- Q2: Platform-Wide 12-Month Revenue & Tokens by Plan Tier and Provider (Executive Overview)
+--   - Business output: `(year_month, plan_code, provider, requests, tokens, cost_usd)`
+--   - Setup 1 (`tl_oltp`): Full multi-million-row 5-table join (`llm_requests` -> `organizations` -> `plans` -> `models` -> `request_statuses`)!
+--   - Setup 2 (`tl_dw` star): 12-partition scan on `fact_requests` -> `dim_date`, `dim_org`, `dim_model`.
+--   - Setup 3 (`tl_dw` agg): Scans ONLY `agg_daily_org_model` (~200K rows instead of 5M–10M!).
+--   - EXPECTED WINNER: Massive 20x–100x speedup from Setup 1 -> Setup 3 -> Setup 4!
+--
+-- Q3: Top 20 Highest-Spending Organizations Over Last 30 Days with Error & Cache Rates
+--   - Business output: `(org_id, org_name, plan_code, requests, cost_usd, error_rate, cache_hit_rate)`
+--   - Setup 1 (`tl_oltp`): 30-day scan of `llm_requests` + joins + GROUP BY + ORDER BY + LIMIT 20.
+--   - Setup 2 (`tl_dw` star): 1-partition pruned scan on `fact_requests` + dims.
+--   - Setup 3 (`tl_dw` agg): 30-day slice of `agg_daily_org_model` + `dim_org` + `dim_status`.
+--
+-- Q4: Model Family Efficiency & Margin Matrix (WITH ROLLUP across Provider -> Model Family)
+--   - Business output: Multi-level `WITH ROLLUP` of cost, tokens, cost-per-1M-tokens, weighted latency.
+--   - Setup 1 (`tl_oltp`) vs. Setup 2 (`fact_requests`) vs. Setup 3 (`agg_daily_org_model`).
+--
+-- Q5: Monthly Organization Cohort Retention Matrix (Last 12 Months)
+--   - Business output: Cohort triangle of active orgs & retention % across M0..M11.
+--   - Setup 1 (`tl_oltp`): Must scan ALL `llm_requests` to find distinct `(org_id, month)`!
+--   - Setup 2 (`tl_dw` star): Full `fact_requests` scan + `dim_org` (`org_id`).
+--   - Setup 3 (`tl_dw` agg): Reads `agg_daily_org_model` (already collapsed to org-day!).
+--
+-- Q6: Point-in-Time Historical Revenue Across a Mid-Year Model Price Cut (Accuracy + Speed!)
+--   - Business output: Pre-cut vs. post-cut revenue & volume for a repriced model.
+--   - Setup 1 (`tl_oltp`): Must range-join `llm_requests` against `model_pricing_history` (`requested_at >= effective_from AND ...`) — brutal non-equi join on 5–10M rows!
+--   - Setup 2 (`tl_dw` star): Simple equi-join `fact_requests.model_sk = dim_model.model_sk` (SCD2 pre-resolved at ETL time!).
+--   - Setup 3 (`tl_dw` agg): Same clean equi-join on `agg_daily_org_model.model_sk = dim_model.model_sk`!
+--   - NOTE: Q6 is an INCREDIBLE interview demo because it proves SCD2 is not just
+--     more accurate — it replaces a slow temporal range-join with an instant integer equi-join!
+--
+-- EXPLAIN ANALYZE CAPTURE
+-- -----------------------
+-- For EVERY query (especially Q2, Q5, and Q6), capture the full `EXPLAIN ANALYZE`
+-- tree for Setup 1, Setup 2, and Setup 3 to paste into `docs/benchmark_report.md`!
+-- ============================================================================

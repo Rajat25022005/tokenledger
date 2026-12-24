@@ -1,0 +1,99 @@
+-- ============================================================================
+-- FILE: sql/oltp/10_isolation_and_locking_demo.sql
+-- PHASE: Week 3 — Advanced OLTP (Isolation Levels, Gap Locks & Next-Key Locks)
+-- LAYER: MySQL 8 OLTP (`tl_oltp` — InnoDB Internals)
+-- DEPENDENCIES: sql/oltp/06_indexes_and_json_generated_cols.sql
+-- ============================================================================
+--
+-- GOAL
+-- ----
+-- Run hands-on, two-terminal concurrency experiments in MySQL 8 InnoDB to
+-- observe **MVCC consistent reads**, **REPEATABLE READ phantom protection**,
+-- **Record Locks**, **Gap Locks**, **Next-Key Locks**, and **Deadlocks** — and
+-- inspect them live using `performance_schema.data_locks` and
+-- `SHOW ENGINE INNODB STATUS`.
+--
+-- WHY THIS MATTERS (HUGE INTERVIEW DIFFERENTIATOR)
+-- ------------------------------------------------
+-- MySQL InnoDB defaults to `REPEATABLE READ` (unlike PostgreSQL, which defaults
+-- to `READ COMMITTED`). Even more importantly, InnoDB prevents phantom reads on
+-- locking reads using **Gap Locks & Next-Key Locks** on B-tree index ranges,
+-- which can unexpectedly block `INSERT`s of brand-new rows that don't even exist
+-- yet! Seeing this happen live makes you unforgettable in database interviews.
+--
+-- SETUP: OPEN THREE TERMINAL SESSIONS CONNECTED TO `tl_oltp`
+-- ----------------------------------------------------------
+-- - Terminal A (Session A): Writer / Locker 1
+-- - Terminal B (Session B): Concurrent Writer / Locker 2
+-- - Terminal C (Observer):  Runs `SELECT * FROM performance_schema.data_locks;`
+--                           and `SELECT * FROM performance_schema.data_lock_waits;`
+-- Create a small dedicated sandbox table (e.g., `lock_demo_budgets(id INT PK,
+-- org_code INT INDEX, amount DECIMAL(10,2))`) with sparse rows like
+-- `org_code IN (10, 20, 30, 50)` so gaps `(10,20)`, `(20,30)`, `(30,50)`, `(50,+inf)`
+-- are crystal clear!
+--
+-- EXACT SPECIFICATION — 5 TWO-SESSION LABS TO SCRIPT & RUN
+-- --------------------------------------------------------
+-- Lab 1: Consistent Non-Locking Read (MVCC Snapshot) under `REPEATABLE READ`
+--   - Session A: `START TRANSACTION;` -> `SELECT amount FROM lock_demo_budgets WHERE id = 1;`
+--   - Session B: `UPDATE lock_demo_budgets SET amount = 999 WHERE id = 1; COMMIT;`
+--   - Session A: Re-run the SAME `SELECT` -> still sees the OLD value (MVCC read view)!
+--   - Session A: Now run `SELECT amount FROM lock_demo_budgets WHERE id = 1 FOR UPDATE;`
+--     -> sees the NEW value `999` (current read bypasses the MVCC snapshot!).
+--   - Repeat under `SET SESSION TRANSACTION ISOLATION LEVEL READ COMMITTED;` and
+--     observe Session A seeing `999` immediately on the plain `SELECT`.
+--
+-- Lab 2: Gap Lock & Next-Key Lock Blocking an INSERT (The Classic MySQL Surprise!)
+--   - Keep default `REPEATABLE READ`.
+--   - Session A: `START TRANSACTION;`
+--     `SELECT * FROM lock_demo_budgets WHERE org_code BETWEEN 20 AND 30 FOR UPDATE;`
+--   - Terminal C: Inspect `performance_schema.data_locks`! Note exact lock types
+--     (`RECORD`, `LOCK_MODE`: `X`, `X,GAP`, `X,REC_NOT_GAP`) on index `idx_org_code`
+--     — notice InnoDB locked the gap `(30, 50)` (supremum/next-key)!
+--   - Session B: Try `INSERT INTO lock_demo_budgets (id, org_code, amount) VALUES (99, 25, 10.00);`
+--     -> **BLOCKS** even though `org_code = 25` does not exist!
+--   - Session B: Try `org_code = 40` -> ALSO **BLOCKS** because of the trailing gap
+--     lock up to the next existing key `50`!
+--   - Session B: Try `org_code = 5` -> succeeds (outside locked gap) OR verify exact boundary!
+--   - Session A: `ROLLBACK;` -> Session B unblocks immediately.
+--
+-- Lab 3: Contrast with `READ COMMITTED` (No Gap Locks!)
+--   - Set BOTH Session A and B to `READ COMMITTED`.
+--   - Repeat Lab 2: `org_code = 25` INSERT now **SUCCEEDS IMMEDIATELY** because
+--     InnoDB disables gap locking under `READ COMMITTED` (except for FK/duplicate checks)!
+--   - Document in `docs/mysql_vs_postgres_notes.md`: why high-concurrency OLTP
+--     systems on MySQL often switch to `READ COMMITTED` to eliminate gap-lock
+--     deadlocks, and what phantom trade-off that introduces.
+--
+-- Lab 4: Locking Read Without an Index = Full Table Lock!
+--   - Session A: `SELECT ... WHERE amount = 100 FOR UPDATE;` (where `amount` is UNINDEXED).
+--   - Terminal C: Inspect `performance_schema.data_locks` -> observe InnoDB locking
+--     EVERY row and gap in the entire clustered index!
+--   - Takeaway: Never run `FOR UPDATE` or `UPDATE ... WHERE` on an unindexed predicate!
+--
+-- Lab 5: Intentional Deadlock & Forensics
+--   - Create a classic two-transaction lock-order inversion (Session A locks id=1
+--     then requests id=2; Session B locks id=2 then requests id=1) OR a classic
+--     MySQL **gap-lock + insert-intention deadlock** (both sessions hold gap locks
+--     on the same gap, then both try to INSERT into that gap!).
+--   - Observe Error 1213 ("Deadlock found when trying to get lock; try restarting transaction").
+--   - Run `SHOW ENGINE INNODB STATUS\G` and read the `LATEST DETECTED DEADLOCK`
+--     section line by line.
+--
+-- CLEANUP
+-- -------
+-- Drop `lock_demo_budgets` at the end (or keep it clearly separated from billing tables).
+--
+-- VERIFICATION CHECKLIST
+-- ----------------------
+-- - Capture actual `performance_schema.data_locks` output snippets from Labs 2 & 4
+--   and paste your annotated findings into `docs/mysql_vs_postgres_notes.md`!
+-- - Prove you observed both Error 1205 (Lock wait timeout) and Error 1213 (Deadlock).
+--
+-- INTERVIEW TALKING POINT
+-- -----------------------
+-- Very few engineers can explain the difference between a gap lock and an
+-- insert-intention lock, or explain why two transactions running `SELECT ... FOR UPDATE`
+-- on non-existent rows followed by `INSERT` deadlock in MySQL `REPEATABLE READ`
+-- while succeeding in `READ COMMITTED`. Document this clearly!
+-- ============================================================================

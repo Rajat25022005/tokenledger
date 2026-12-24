@@ -1,0 +1,79 @@
+-- ============================================================================
+-- FILE: sql/oltp/04_basic_crud_and_joins.sql
+-- PHASE: Week 1 — Basic SQL on OLTP
+-- LAYER: MySQL 8 OLTP (`tl_oltp`)
+-- DEPENDENCIES: sql/oltp/03_bulk_load_infile.sql (5M–10M rows loaded)
+-- ============================================================================
+--
+-- GOAL
+-- ----
+-- Master foundational SQL on a realistic multi-million-row 3NF schema: safe
+-- CRUD operations, multi-table INNER/LEFT joins, GROUP BY / HAVING aggregations,
+-- date-range filtering, and sargable predicate design. These exercises directly
+-- seed queries Q01–Q15 in `docs/query_catalog.md`.
+--
+-- EXACT SPECIFICATION — QUERIES TO WRITE & TEST
+-- ---------------------------------------------
+-- Organize this file into clearly commented numbered sections (Q01–Q15):
+--
+-- Section A: CRUD & Constraint Safety
+--   1. Register a new organization under an existing parent org, create a user,
+--      and issue an API key (verify FK + default values).
+--   2. Update an org's monthly budget and mark a compromised API key as revoked.
+--   3. Soft-delete vs. hard-delete: deactivate a user (`is_active = 0`) and
+--      attempt a hard `DELETE` on an org that has `llm_requests` to observe the
+--      FK restriction protecting billing history.
+--
+-- Section B: Multi-Table Joins (INNER, LEFT, Anti-Join)
+--   4. List active API keys with their owner's email, organization name, and
+--      plan tier (4-table INNER JOIN).
+--   5. Find organizations that have registered users but ZERO `llm_requests` in
+--      the last 30 days (LEFT JOIN ... WHERE ... IS NULL anti-join).
+--   6. Retrieve all `invoices` for a given month joined to `organizations` and
+--      `plans`, including unpaid/draft invoices.
+--   7. Compare `models` current price against the latest row in
+--      `model_pricing_history` to verify pricing consistency.
+--
+-- Section C: Filtering, Sorting, Pagination & Sargability
+--   8. Fetch the 50 most recent failed requests (`is_error = 1`) for a specific
+--      `org_id` using a sargable date range (`requested_at >= '...' AND requested_at < '...'`).
+--   9. Contrast the speed of `WHERE YEAR(requested_at) = 2026 AND MONTH(requested_at) = 1`
+--      (NON-sargable — defeats indexes!) vs. an explicit half-open range
+--      (`>= '2026-01-01' AND < '2026-02-01'`).
+--  10. Contrast naive `OFFSET 500000 LIMIT 50` pagination vs. keyset (cursor)
+--      pagination (`WHERE request_id < :last_seen_id ORDER BY request_id DESC LIMIT 50`).
+--
+-- Section D: GROUP BY, HAVING & Multi-Metric Aggregations
+--  11. Monthly total spend, request count, total input/output tokens, and cache
+--      hit rate (`AVG(cache_hit)`) per model for a given 30-day window.
+--  12. Top 20 highest-spending organizations in the last 30 days whose total
+--      spend exceeds $500 (`GROUP BY` + `HAVING`).
+--  13. Error rate breakdown by `status_code` and `provider` (percentage of total
+--      requests using conditional sums).
+--  14. Average, min, max latency per `model_family` split by `cache_hit = 0` vs.
+--      `cache_hit = 1` (proving the latency benefit of exact-match caching).
+--  15. Organizations exceeding their daily budget limit more than 3 times in a
+--      single month (`org_daily_budgets` + `HAVING COUNT(*) > 3`).
+--
+-- MYSQL 8 GOTCHAS
+-- ---------------
+-- - `ONLY_FULL_GROUP_BY` is enabled by default in MySQL 8: every non-aggregated
+--   SELECT column must appear in `GROUP BY` (or be functionally dependent on a
+--   PK in `GROUP BY` — MySQL 8 is smart about PK functional dependency!).
+-- - Never use `BETWEEN '2026-01-01' AND '2026-01-31'` on a `DATETIME(3)` column!
+--   `'2026-01-31'` coerces to `'2026-01-31 00:00:00.000'`, silently dropping all
+--   24 hours of January 31st! Always use half-open intervals `[start, next_day)`.
+--
+-- VERIFICATION CHECKLIST
+-- ----------------------
+-- - Run all 15 queries against your 5M–10M row `tl_oltp` database.
+-- - Record execution times of the slow full-scan queries right now — these are
+--   your Week 1 "before indexes" baseline!
+-- - Copy your finalized, cleaned versions into `docs/query_catalog.md` (Q01–Q15).
+--
+-- INTERVIEW TALKING POINT
+-- -----------------------
+-- Explaining why `BETWEEN` fails on `DATETIME(3)` columns, why wrapping an
+-- indexed column in `DATE()`/`YEAR()` kills index usage, and why keyset
+-- pagination scales in O(log N) while `OFFSET` degrades linearly in O(N).
+-- ============================================================================

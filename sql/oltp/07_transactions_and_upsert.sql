@@ -1,0 +1,77 @@
+-- ============================================================================
+-- FILE: sql/oltp/07_transactions_and_upsert.sql
+-- PHASE: Week 2 — Intermediate OLTP SQL (ACID Transactions & Upserts)
+-- LAYER: MySQL 8 OLTP (`tl_oltp`)
+-- DEPENDENCIES: sql/oltp/01_schema_ddl.sql, 03_bulk_load_infile.sql
+-- ============================================================================
+--
+-- GOAL
+-- ----
+-- Build bulletproof transactional write patterns for billing: atomic multi-table
+-- mutations, idempotent `INSERT ... ON DUPLICATE KEY UPDATE` using modern MySQL 8
+-- row-alias syntax, savepoints, and safe error recovery.
+--
+-- EXACT SPECIFICATION — PATTERNS TO IMPLEMENT & TEST
+-- --------------------------------------------------
+-- 1. Atomic Usage Recording + Daily Budget Upsert Transaction:
+--    - Wrap in `START TRANSACTION; ... COMMIT;`:
+--      a) Insert a new row into `llm_requests` (with a unique `request_uuid`).
+--      b) Upsert into `org_daily_budgets` for `(org_id, DATE(requested_at))`:
+--         - If no row exists yet for today: insert with org's default daily
+--           budget limit, `spend_usd = new_cost`, `request_count = 1`.
+--         - If row exists: atomically increment `spend_usd = spend_usd + new_cost`,
+--           `request_count = request_count + 1`, `updated_at = NOW(3)`.
+--      c) Update `api_keys.last_used_at = NOW(3)` for that `api_key_id`.
+--    - Use **MySQL 8.0.19+ row-alias syntax** (`INSERT INTO ... VALUES (...) AS new_row
+--      ON DUPLICATE KEY UPDATE spend_usd = org_daily_budgets.spend_usd + new_row.spend_usd`)
+--      instead of the deprecated `VALUES(col)` function!
+--
+-- 2. Idempotent Retry Pattern (`request_uuid` deduplication):
+--    - Simulate a network retry from `workers/stream_consumer.py` sending the
+--      exact same `request_uuid` twice!
+--    - Demonstrate why blindly running `ON DUPLICATE KEY UPDATE` on `org_daily_budgets`
+--      after `INSERT IGNORE INTO llm_requests` causes **double-billing** unless
+--      you check `ROW_COUNT()` (must be 1, not 0!) before incrementing spend!
+--
+-- 3. Multi-Step Plan Upgrade Transaction with `SAVEPOINT`:
+--    - Start transaction:
+--      a) Update `organizations.plan_id` and `monthly_budget_usd`.
+--      b) Set `SAVEPOINT after_plan_update;`.
+--      c) Update today's `org_daily_budgets.budget_limit_usd`.
+--      d) Simulate a validation failure -> `ROLLBACK TO SAVEPOINT after_plan_update;`
+--         vs. full `ROLLBACK;` and inspect resulting row states.
+--
+-- 4. Bulk Upsert Drill:
+--    - Upsert a batch of 50 `(org_id, budget_date)` rows in a SINGLE
+--      `INSERT ... VALUES (...), (...), ... AS new_vals ON DUPLICATE KEY UPDATE ...`
+--      statement (this is the exact pattern your stream consumer uses to keep
+--      OLTP round-trips tiny!).
+--
+-- MYSQL 8 GOTCHAS
+-- ---------------
+-- - `VALUES(col)` inside `ON DUPLICATE KEY UPDATE` triggers deprecation warnings
+--   in MySQL 8.0.20+. Always use the row-alias syntax `AS new_row`!
+-- - `INSERT ... ON DUPLICATE KEY UPDATE` on a table with an `AUTO_INCREMENT` PK
+--   increments the auto-increment counter EVEN when an update (conflict) happens
+--   under default `innodb_autoinc_lock_mode = 2`! That's why auto-increment IDs
+--   can have gaps — never assume gapless IDs!
+-- - Remember: `ROW_COUNT()` returns `1` for an insert, `2` for an update of an
+--   existing row, and `0` if an existing row matched with identical values!
+-- - DDL statements (`CREATE`, `ALTER`, `TRUNCATE`) cause an **implicit COMMIT**
+--   in MySQL — never put DDL inside a transaction expecting rollback!
+--
+-- VERIFICATION & "TRY BREAKING IT" EXPERIMENTS
+-- --------------------------------------------
+-- 1. Execute the retry test twice with the same `request_uuid` and prove
+--    `org_daily_budgets.spend_usd` only incremented ONCE.
+-- 2. Verify zero deprecation warnings (`SHOW WARNINGS;`) when using row-alias
+--    upsert syntax.
+-- 3. Intentionally fail step (c) inside a transaction and verify `ROLLBACK`
+--    restores step (a) cleanly.
+--
+-- INTERVIEW TALKING POINT
+-- -----------------------
+-- Explaining the classic double-billing bug (retried message triggers
+-- `INSERT IGNORE` + unconditional budget increment) and how checking `ROW_COUNT()`
+-- or deriving budgets from deduplicated events guarantees at-most-once billing.
+-- ============================================================================

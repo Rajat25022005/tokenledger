@@ -1,0 +1,76 @@
+-- ============================================================================
+-- FILE: sql/analytics/03_growth_and_running_totals.sql
+-- PHASE: Week 5 — Analytical SQL (MoM/YoY Growth, Moving Averages, Running Totals)
+-- LAYER: MySQL 8 DW (`tl_dw`)
+-- DEPENDENCIES: sql/dw/06_etl_summary_tables.sql
+-- ============================================================================
+--
+-- GOAL
+-- ----
+-- Implement core financial and product growth time-series queries on `tl_dw`:
+-- Month-over-Month (MoM) and Year-over-Year (YoY) growth, cumulative YTD/MTD
+-- running totals, 7-day / 28-day rolling averages, and invoice cash-collection
+-- velocity from `fact_invoice_lifecycle`.
+--
+-- EXACT SPECIFICATION — ANALYTICAL QUERIES TO WRITE (FEEDS CATALOG Q53–Q56)
+-- -------------------------------------------------------------------------
+--
+-- Query 1: Platform MoM & YoY Revenue and Token Growth
+--   - Aggregate `agg_daily_org_model` by `dim_date.year_num, dim_date.month_num,
+--     dim_date.year_month_str` (ensuring a complete calendar spine from `dim_date`
+--     so a zero-revenue month never shifts `LAG` offsets!).
+--   - Compute:
+--     * `prev_month_rev = LAG(monthly_rev, 1) OVER (ORDER BY year_month_str)`
+--     * `mom_growth_pct = ROUND(100.0 * (monthly_rev - prev_month_rev) / NULLIF(prev_month_rev, 0), 2)`
+--     * `prev_year_rev = LAG(monthly_rev, 12) OVER (ORDER BY year_month_str)`
+--     * `yoy_growth_pct = ROUND(100.0 * (monthly_rev - prev_year_rev) / NULLIF(prev_year_rev, 0), 2)`
+--     * `ytd_running_rev = SUM(monthly_rev) OVER (PARTITION BY year_num ORDER BY month_num ROWS UNBOUNDED PRECEDING)`
+--     * `trailing_3m_avg_rev = AVG(monthly_rev) OVER (ORDER BY year_month_str ROWS BETWEEN 2 PRECEDING AND CURRENT ROW)`
+--
+-- Query 2: Daily Spend Running Total & 7-Day Moving Average per Provider
+--   - Build a `(full_date, provider)` calendar spine from `dim_date` cross-joined
+--     to distinct providers so missing days become `0` instead of corrupting
+--     7-row windows!
+--   - Compute:
+--     * Daily spend, 7-day moving average, 28-day moving average
+--     * Month-to-date running spend (`PARTITION BY provider, year_month_str ORDER BY full_date`)
+--     * Provider share of daily platform spend (`100.0 * daily_spend / SUM(daily_spend) OVER (PARTITION BY full_date)`).
+--
+-- Query 3: Budget Burn-Rate & End-of-Month Spend Forecast (from `fact_org_budget_daily`)
+--   - For the current/latest month, compute each org's cumulative MTD spend,
+--     days elapsed in month, projected full-month spend (`mtd_spend / days_elapsed * days_in_month`),
+--     and flag orgs projected to exceed 110% of `dim_org.monthly_budget_usd`.
+--
+-- Query 4: Invoice Cash-Flow & Collection Velocity (from `fact_invoice_lifecycle`)
+--   - Demonstrate **Role-Playing `dim_date` Joins** (joining `dim_date` twice:
+--     `d_billing` on `billing_month_date_key` and `d_paid` on `paid_date_key`)!
+--   - Compute by billing month: total invoiced USD, total collected USD,
+--     collection rate %, average `days_to_issue`, average `days_to_pay`, late
+--     payment rate %, and cumulative uncollected Accounts Receivable (AR) balance!
+--
+-- MYSQL 8 GOTCHAS
+-- ---------------
+-- - Always guard division with `NULLIF(denominator, 0)`! Under strict `sql_mode`
+--   with `ERROR_FOR_DIVISION_BY_ZERO`, dividing by zero yields NULL or error;
+--   `NULLIF` makes the intent explicit and safe.
+-- - `LAG(val, 12)` only means "12 months ago" IF your CTE guarantees there are
+--   NO missing months in the sequence! Left-joining onto a `dim_date` month
+--   spine guarantees `LAG(..., 12)` is truly Year-over-Year!
+-- - Remember: `fact_invoice_lifecycle` uses `paid_date_key = 0` for unpaid
+--   invoices — filter `paid_date_key <> 0` (or `LEFT JOIN` / check `current_status = 'paid'`)
+--   when computing collection timing metrics!
+--
+-- VERIFICATION CHECKLIST
+-- ----------------------
+-- - Verify `yoy_growth_pct` is NULL for the first 12 months and non-NULL starting
+--   in Month 13 (requires >= 13 months of generated data from `generate_data.py`!).
+-- - Verify `SUM(provider_share_pct)` across all providers equals `100.00%` on
+--   every active day.
+--
+-- INTERVIEW TALKING POINT
+-- -----------------------
+-- Explaining why `LAG(rev, 12)` silently breaks on sparse time series without
+-- a `dim_date` calendar spine, and showcasing role-playing date dimensions on
+-- `fact_invoice_lifecycle` (`billing_month_date_key` vs. `issued_date_key` vs.
+-- `paid_date_key`).
+-- ============================================================================

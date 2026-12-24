@@ -1,0 +1,84 @@
+-- ============================================================================
+-- FILE: sql/oltp/11_skip_locked_invoice_queue.sql
+-- PHASE: Week 3 — Advanced OLTP (`FOR UPDATE SKIP LOCKED` Job Queue)
+-- LAYER: MySQL 8 OLTP (`tl_oltp`)
+-- DEPENDENCIES: sql/oltp/01_schema_ddl.sql (`invoice_jobs`),
+--               sql/oltp/06_indexes_and_json_generated_cols.sql (`idx_invoice_jobs_poll`),
+--               sql/oltp/08_triggers_procs_events.sql (`sp_generate_org_invoice`)
+-- ============================================================================
+--
+-- GOAL
+-- ----
+-- Implement a concurrent, lock-contention-free relational job queue on
+-- `tl_oltp.invoice_jobs` using MySQL 8's `SELECT ... FOR UPDATE SKIP LOCKED`,
+-- enabling multiple invoice workers to claim and process billing jobs in
+-- parallel without blocking each other or double-invoicing any organization.
+--
+-- EXACT SPECIFICATION — QUEUE LIFECYCLE QUERIES TO WRITE
+-- ------------------------------------------------------
+-- 1. Enqueue Monthly Billing Jobs (Idempotent Producer):
+--    - Insert one `'pending'` job per active organization for a target
+--      `billing_month` (e.g., `'2026-02-01'`) using `INSERT IGNORE` (guarded by
+--      `UNIQUE KEY (org_id, billing_month)`).
+--
+-- 2. Claim Next Job(s) — The Core `SKIP LOCKED` Transaction:
+--    - Inside `START TRANSACTION;`:
+--      a) Select the next eligible batch (e.g., `LIMIT 1` or `LIMIT 5`) from
+--         `invoice_jobs` where `status = 'pending' AND run_after <= NOW(3)`
+--         ordered by `run_after ASC, job_id ASC`
+--         with **`FOR UPDATE SKIP LOCKED`**!
+--      b) Immediately update those claimed `job_id`(s) to:
+--         - `status = 'processing'`
+--         - `locked_by = :worker_id`
+--         - `locked_at = NOW(3)`
+--         - `attempts = attempts + 1`
+--         - `updated_at = NOW(3)`
+--      c) `COMMIT;` (FAST claim transaction — release row locks immediately so
+--         other workers never stall while heavy invoice aggregation runs!).
+--
+-- 3. Complete / Fail / Retry Transitions:
+--    - On success (after calling `sp_generate_org_invoice`):
+--      * Update `invoice_jobs SET status = 'done', updated_at = NOW(3) WHERE job_id = :id AND locked_by = :worker_id`.
+--    - On transient error (if `attempts < max_attempts`, e.g. 5):
+--      * Update `status = 'pending'`, `run_after = NOW(3) + INTERVAL POW(2, attempts) MINUTE`,
+--        `last_error = :err`, `locked_by = NULL`, `locked_at = NULL`.
+--    - On permanent failure (`attempts >= max_attempts`):
+--      * Update `status = 'failed'`, `last_error = :err`.
+--
+-- 4. Contrast Demo: `FOR UPDATE` vs. `FOR UPDATE NOWAIT` vs. `FOR UPDATE SKIP LOCKED`:
+--    - Write three short two-session test scripts demonstrating:
+--      a) Plain `FOR UPDATE`: Session B hangs waiting for Session A's row!
+--      b) `FOR UPDATE NOWAIT`: Session B fails immediately with Error 3572!
+--      c) `FOR UPDATE SKIP LOCKED`: Session B instantly skips Session A's locked
+--         row and claims the very next pending `job_id`!
+--
+-- MYSQL 8 GOTCHAS
+-- ---------------
+-- - NEVER hold the DB transaction open while doing slow work (like sending
+--   emails or calling Stripe) if you can use the 2-phase "claim-and-commit, then
+--   process, then mark done" pattern — combined with `evt_reclaim_stale_invoice_jobs`
+--   from Week 2 to recover jobs if a worker crashes mid-flight!
+-- - Make sure your `WHERE status = 'pending' AND run_after <= NOW(3) ORDER BY run_after, job_id`
+--   uses the composite index `idx_invoice_jobs_poll (status, run_after, job_id)`!
+--   Without that index, InnoDB scans and locks unrelated rows, defeating `SKIP LOCKED`!
+-- - Test `SKIP LOCKED` under `READ COMMITTED` vs. `REPEATABLE READ` and inspect
+--   `performance_schema.data_locks` to see how gap locks interact with queue polling.
+--
+-- VERIFICATION & "TRY BREAKING IT" EXPERIMENTS
+-- --------------------------------------------
+-- 1. Open Terminal A and Terminal B. Start a transaction in A claiming 1 job
+--    (do NOT commit yet). Run the same claim query in B -> confirm B returns
+--    a DIFFERENT `job_id` with zero wait time!
+-- 2. In Week 6, `workers/invoice_worker.py` will run 4 concurrent workers
+--    using this exact SQL against 500 pending jobs and prove:
+--    - 500 jobs processed, 0 duplicates, 0 lock wait timeouts.
+--
+-- INTERVIEW TALKING POINT
+-- -----------------------
+-- When do you use a MySQL `SKIP LOCKED` queue vs. Redis Streams?
+-- - Use **Redis Streams** for high-throughput, ephemeral-to-ingest firehose
+--   events (tens of thousands of LLM usage events/sec buffering writes away from MySQL).
+-- - Use **MySQL `FOR UPDATE SKIP LOCKED`** for lower-volume, strictly
+--   transactional business workflows (monthly invoicing, outbox publishing) where
+--   the job state must commit atomically alongside relational billing records!
+-- ============================================================================

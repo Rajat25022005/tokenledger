@@ -1,0 +1,82 @@
+-- ============================================================================
+-- FILE: sql/oltp/12_explain_analyze_tuning.sql
+-- PHASE: Week 3 — Advanced OLTP (`EXPLAIN ANALYZE` Query Tuning)
+-- LAYER: MySQL 8 OLTP (`tl_oltp` at 5M–10M rows)
+-- DEPENDENCIES: sql/oltp/06_indexes_and_json_generated_cols.sql
+-- ============================================================================
+--
+-- GOAL
+-- ----
+-- Master MySQL 8's `EXPLAIN FORMAT=TREE` and `EXPLAIN ANALYZE` (introduced in
+-- MySQL 8.0.18) by diagnosing 5 realistic slow queries against your 5M–10M row
+-- `tl_oltp` database, systematically tuning each one, and documenting exact
+-- before/after execution plans, actual row counts, and wall-clock timings.
+--
+-- EXACT SPECIFICATION — 5 BEFORE/AFTER TUNING CASES
+-- -------------------------------------------------
+-- For EACH case below, write:
+--   (a) The slow/naive query
+--   (b) `EXPLAIN ANALYZE` output notes (cost estimate vs. actual time, loops, rows)
+--   (c) Root-cause diagnosis (full scan? non-sargable predicate? filesort?
+--       temp table spill? random PK lookup? bad join order?)
+--   (d) The tuned query and/or supporting index
+--   (e) Post-tuning `EXPLAIN ANALYZE` results and speedup factor (e.g., 42x faster)
+--
+-- Case 1: Non-Sargable Date Filter vs. Half-Open Index Range Scan
+--   - Before: `WHERE DATE_FORMAT(requested_at, '%Y-%m') = '2026-01' AND org_id = 42`
+--   - After:  `WHERE org_id = 42 AND requested_at >= '2026-01-01' AND requested_at < '2026-02-01'`
+--   - Watch for: Table scan (5M+ rows) -> Index range scan (~10K rows).
+--
+-- Case 2: Covering Index Eliminating Clustered-Index Lookups
+--   - Before: Query selecting an unindexed column (or disabling covering index via
+--     `IGNORE INDEX`) forcing thousands of random InnoDB PK lookups.
+--   - After:  Query satisfied purely from `idx_req_org_time_model_cover`
+--     (`Covering index range scan` in `EXPLAIN ANALYZE`).
+--
+-- Case 3: Unindexed JSON Extraction vs. Indexed VIRTUAL Generated Column
+--   - Before: `WHERE metadata->>'$.region' = 'eu-west-1' AND requested_at >= ...`
+--     (test before/ignoring `idx_req_region_time`).
+--   - After:  Query hitting `idx_req_region_time` on `(meta_region, requested_at)`.
+--
+-- Case 4: Deep Pagination (`OFFSET 1000000 LIMIT 50`) vs. Keyset / Deferred Join
+--   - Before: `SELECT * FROM llm_requests WHERE org_id = 1 ORDER BY requested_at DESC LIMIT 50 OFFSET 200000;`
+--   - After:  Compare TWO fixes:
+--     1. Keyset cursor pagination (`WHERE org_id = 1 AND (requested_at, request_id) < (:ts, :id)`)
+--     2. Deferred Join (`JOIN (SELECT request_id FROM ... LIMIT 50 OFFSET 200000) sub USING (request_id)`)
+--        — explain why deferred join still helps when random page jumps are required!
+--
+-- Case 5: Heavy Cross-Org Analytical Dashboard Query on OLTP (THE MOTIVATION FOR WEEK 4!)
+--   - Run a platform-wide 12-month dashboard query on `tl_oltp` (e.g., monthly
+--     spend, tokens, error rate, and cache hit rate by plan tier & model family
+--     joining `llm_requests` -> `organizations` -> `plans` -> `models` -> `request_statuses`).
+--   - Observe `EXPLAIN ANALYZE`: even WITH OLTP indexes, scanning 5M–10M rows and
+--     joining 5 normalized tables takes multiple seconds!
+--   - Save this exact query & plan — it becomes Setup #1 ("Raw OLTP") in your
+--     Week 6 `docs/benchmark_report.md` proving WHY you built `tl_dw` + summary
+--     tables + Redis!
+--
+-- MYSQL 8 GOTCHAS
+-- ---------------
+-- - `EXPLAIN ANALYZE` ACTUALLY EXECUTES the query (unlike plain `EXPLAIN`)!
+--   Never run `EXPLAIN ANALYZE` on an unindexed `DELETE`/`UPDATE` in production;
+--   for DML, wrap in `START TRANSACTION; EXPLAIN ANALYZE ...; ROLLBACK;`!
+-- - Read `EXPLAIN ANALYZE` trees **inside-out** (deepest indented node runs first).
+--   Watch for massive gaps between estimated `rows=` and `actual rows=` — that
+--   signals stale statistics (fix with `ANALYZE TABLE` or MySQL 8 Histograms:
+--   `ANALYZE TABLE ... UPDATE HISTOGRAM ON ...`!).
+-- - Beware warm vs. cold InnoDB Buffer Pool effects: running the exact same
+--   query a second time is often 5–10x faster purely because pages are now in RAM.
+--   Always note whether your timing is cold or warm!
+--
+-- VERIFICATION CHECKLIST
+-- ----------------------
+-- - All 5 cases have recorded before/after `EXPLAIN ANALYZE` snippets.
+-- - Bonus: Test creating a MySQL 8 Column Histogram on a skewed non-indexed
+--   column (like `status_id` or `cache_hit`) and inspect `information_schema.COLUMN_STATISTICS`.
+--
+-- INTERVIEW TALKING POINT
+-- -----------------------
+-- Showing real `EXPLAIN ANALYZE` trees comparing `estimated rows` vs. `actual rows`,
+-- `actual time=first_row..last_row`, and `loops`, and proving where OLTP indexing
+-- hits a ceiling (motivating a separate star-schema warehouse), is peak senior SQL fluency.
+-- ============================================================================

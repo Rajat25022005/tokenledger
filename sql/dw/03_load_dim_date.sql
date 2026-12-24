@@ -1,0 +1,67 @@
+-- ============================================================================
+-- FILE: sql/dw/03_load_dim_date.sql
+-- PHASE: Week 4 — Conformed Date Dimension (Recursive CTE)
+-- LAYER: MySQL 8 DW (`tl_dw`)
+-- DEPENDENCIES: sql/dw/01_dw_schema_ddl.sql,
+--               infra/mysql_dw/my.cnf (`cte_max_recursion_depth >= 10000`)
+-- ============================================================================
+--
+-- GOAL
+-- ----
+-- Populate `tl_dw.dim_date` for a full multi-year span (e.g., `2023-01-01`
+-- through `2028-12-31`, ~2,192 days) PLUS the special `date_key = 0` sentinel
+-- row ("Not Yet Occurred / Unknown") using a **MySQL 8 Recursive CTE** — since
+-- MySQL has NO `generate_series()` function!
+--
+-- EXACT SPECIFICATION — STEPS TO IMPLEMENT
+-- ----------------------------------------
+-- 1. Session safety guard (in case `my.cnf` wasn't loaded):
+--    - `SET SESSION cte_max_recursion_depth = 10000;`
+--
+-- 2. Insert the sentinel "Unknown / Pending Milestone" row (`date_key = 0`):
+--    - Why? In `fact_invoice_lifecycle`, an unpaid draft invoice has no `paid_at`
+--      or `issued_at` date yet. Using `date_key = 0` (instead of NULL) allows
+--      clean INNER JOINs to `dim_date` without silently dropping unpaid invoices!
+--    - Use `full_date = '1900-01-01'`, `month_name = 'Unknown'`, `year_month_str = '0000-00'`, etc.
+--
+-- 3. Generate calendar rows with `WITH RECURSIVE dates AS (...)`:
+--    - Anchor: `SELECT DATE('2023-01-01') AS d`
+--    - Recursive step: `SELECT DATE_ADD(d, INTERVAL 1 DAY) FROM dates WHERE d < '2028-12-31'`
+--    - Project into `dim_date` columns:
+--      * `date_key`: `CAST(DATE_FORMAT(d, '%Y%m%d') AS UNSIGNED)`
+--      * `year_num`: `YEAR(d)`
+--      * `quarter_num`: `QUARTER(d)`
+--      * `month_num`: `MONTH(d)`
+--      * `month_name`: `MONTHNAME(d)`
+--      * `year_month_str`: `DATE_FORMAT(d, '%Y-%m')`
+--      * `iso_week_num`: `WEEK(d, 3)` (Mode 3 = ISO-8601 week numbering!)
+--      * `day_of_month`: `DAYOFMONTH(d)`
+--      * `day_of_week`: `DAYOFWEEK(d)` (or `WEEKDAY(d) + 1` for ISO Monday=1..Sunday=7 —
+--        pick one convention and document it in `docs/data_dictionary.md`!)
+--      * `day_name`: `DAYNAME(d)`
+--      * `is_weekend`: `CASE WHEN DAYOFWEEK(d) IN (1, 7) THEN 1 ELSE 0 END`
+--      * `is_month_start`: `CASE WHEN DAY(d) = 1 THEN 1 ELSE 0 END`
+--      * `is_month_end`: `CASE WHEN d = LAST_DAY(d) THEN 1 ELSE 0 END`
+--    - Make the script idempotent (`INSERT IGNORE INTO dim_date ...`).
+--
+-- MYSQL 8 GOTCHAS
+-- ---------------
+-- - Default `cte_max_recursion_depth` is 1000. Without raising it to >= 5000,
+--   generating 6 years (~2,192 days) fails immediately with Error 3636!
+-- - `WEEK(d)` without a mode argument defaults to Sunday-based US weeks and can
+--   return week `0`! Always pass mode `3` (`WEEK(d, 3)`) for ISO-8601 weeks.
+-- - Document this Recursive CTE pattern as MySQL's `generate_series` alternative
+--   in `docs/mysql_vs_postgres_notes.md`.
+--
+-- VERIFICATION CHECKLIST
+-- ----------------------
+-- - Verify `SELECT COUNT(*) FROM dim_date;` = 2,193 (2,192 days + 1 sentinel row).
+-- - Check leap day `20240229` and `20280229` both exist and have `is_month_end = 1`.
+-- - Re-run the script to verify 100% idempotency (zero errors, unchanged count).
+--
+-- INTERVIEW TALKING POINT
+-- -----------------------
+-- Using a `0` / unknown sentinel row in `dim_date` is a classic Kimball best
+-- practice for accumulating snapshots (`fact_invoice_lifecycle`), preventing
+-- NULL-join bugs where unpaid invoices disappear from BI dashboards.
+-- ============================================================================

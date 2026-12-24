@@ -1,0 +1,95 @@
+-- ============================================================================
+-- FILE: sql/analytics/04_top_n_gaps_islands_pivots_percentiles.sql
+-- PHASE: Week 5 — Analytical SQL (Top-N, Gaps & Islands, Pivots, Percentiles)
+-- LAYER: MySQL 8 DW (`tl_dw`)
+-- DEPENDENCIES: sql/dw/06_etl_summary_tables.sql
+-- ============================================================================
+--
+-- GOAL
+-- ----
+-- Master the four most frequently tested senior analytical SQL patterns in
+-- MySQL 8 — including MySQL-specific workarounds where Postgres/Snowflake have
+-- extra syntax (`PIVOT`, `FILTER`, `PERCENTILE_CONT`, `QUALIFY`).
+--
+-- EXACT SPECIFICATION — 4 PATTERN SUITES TO WRITE (FEEDS CATALOG Q57–Q60)
+-- -----------------------------------------------------------------------
+--
+-- === PATTERN 1: TOP-N PER GROUP (WITH PARETO / 80-20 CONCENTRATION) ===
+-- Query 1A: Top 3 Most Expensive Models per Plan Tier (Last 90 Days)
+--   - Aggregate `agg_daily_org_model` by `(plan_code, model_code)`.
+--   - Rank via `DENSE_RANK() OVER (PARTITION BY plan_code ORDER BY total_spend DESC)`.
+--   - Filter `WHERE rnk <= 3` in outer SELECT (MySQL has no `QUALIFY`).
+-- Query 1B: Pareto (80/20) Spend Concentration
+--   - Rank all organizations by total revenue descending, compute cumulative %
+--     of platform revenue (`SUM(org_rev) OVER (ORDER BY org_rev DESC) / SUM(org_rev) OVER ()`),
+--     and determine what % of orgs drive 80% of total revenue!
+--
+-- === PATTERN 2: GAPS AND ISLANDS ===
+-- Query 2A: Consecutive Budget-Breach Streaks ("Islands")
+--   - Source: `fact_org_budget_daily` joined to `dim_date` WHERE `is_over_budget = 1`.
+--   - Classic **Date-minus-RowNumber** trick:
+--     1. Assign `rn = ROW_NUMBER() OVER (PARTITION BY org_id ORDER BY full_date)`
+--     2. Compute `island_key = DATE_SUB(full_date, INTERVAL rn DAY)` — consecutive
+--        days produce the EXACT SAME `island_key`!
+--     3. Group by `(org_id, island_key)` to output: `streak_start_date`,
+--        `streak_end_date`, `streak_length_days`, `total_overspend_usd`.
+--     4. Filter `HAVING streak_length_days >= 3` to find chronic budget offenders!
+-- Query 2B: Inactive / Outage Gaps ("Gaps")
+--   - For high-spend enterprise orgs, find unexpected multi-day silence gaps
+--     where an org had ZERO traffic for >= 2 consecutive days using `LAG(full_date)`
+--     + `DATEDIFF(full_date, prev_active_date) > 1`.
+--
+-- === PATTERN 3: PIVOTS VIA CONDITIONAL AGGREGATION ===
+-- Query 3A: Monthly Revenue by Provider Pivot Table
+--   - MySQL 8 has NO `PIVOT` keyword and NO Postgres `SUM(x) FILTER (WHERE ...)`.
+--   - Use `SUM(CASE WHEN dm.provider = 'openai' THEN a.total_cost_usd ELSE 0 END) AS openai_usd`,
+--     repeated for `'anthropic'`, `'google'`, `'meta'`, plus `total_usd` per `year_month_str`.
+-- Query 3B: Plan Tier × Request Status Breakdown Matrix
+--   - Rows = `plan_code`, Columns = `ok_pct`, `rate_limited_pct`, `budget_exceeded_pct`,
+--     `timeout_pct`, `error_pct`, `cache_hit_pct`.
+--
+-- === PATTERN 4: PERCENTILES VIA `NTILE` & `PERCENT_RANK` (NO `PERCENTILE_CONT`!) ===
+-- Query 4A: Latency p50 / p95 / p99 per Model (from `fact_requests` with partition pruning!)
+--   - **MYSQL 8 LIMITATION**: Unlike Postgres (`PERCENTILE_CONT(0.95) WITHIN GROUP
+--     (ORDER BY latency_ms)`), MySQL 8 does NOT have ordered-set aggregate percentile
+--     functions!
+--   - Implement BOTH approaches on a 30-day pruned slice of `fact_requests`
+--     (`WHERE request_date >= ... AND cache_hit = 0`) and compare them:
+--     1. **`PERCENT_RANK()` / `CUME_DIST()` method (More accurate!)**:
+--        - CTE computes `cd = CUME_DIST() OVER (PARTITION BY model_sk ORDER BY latency_ms)`
+--        - Outer query groups by `model_sk`:
+--          * `p50_ms = MIN(CASE WHEN cd >= 0.50 THEN latency_ms END)`
+--          * `p95_ms = MIN(CASE WHEN cd >= 0.95 THEN latency_ms END)`
+--          * `p99_ms = MIN(CASE WHEN cd >= 0.99 THEN latency_ms END)`
+--     2. **`NTILE(100)` method (Bucket decile/percentile approximation)**:
+--        - CTE assigns `bucket = NTILE(100) OVER (PARTITION BY model_sk ORDER BY latency_ms)`
+--        - Take `MAX(latency_ms)` for buckets 50, 95, 99.
+--        - Note the subtle inaccuracy of `NTILE(100)` when a group has < 100 rows
+--          or uneven remainder buckets vs. `CUME_DIST()` / `PERCENT_RANK()`!
+-- Query 4B: Spend Deciles (`NTILE(10)`) Segmenting Organizations into Whale / Mid / Long-Tail Tiers.
+--
+-- MYSQL 8 GOTCHAS
+-- ---------------
+-- - Always filter `fact_requests` by `request_date` (the `RANGE COLUMNS`
+--   partition key) when running `PERCENT_RANK()`/`CUME_DIST()` over raw rows!
+--   Sorting 10M rows in a window function without partition pruning will spill
+--   gigabytes to disk (`temptable_max_ram` exceeded -> InnoDB disk temp table).
+-- - Contrast `PERCENT_RANK()` (`(rank - 1) / (N - 1)`, ranges `[0, 1]`) vs.
+--   `CUME_DIST()` (`count_le / N`, ranges `(0, 1]` — matches exact discrete
+--   percentile definition `PERCENTILE_DISC`!).
+--
+-- VERIFICATION CHECKLIST
+-- ----------------------
+-- - Verify for Query 2A that manually inspecting the raw daily rows for one
+--   flagged org confirms an uninterrupted N-day streak of `is_over_budget = 1`.
+-- - Verify for Query 4A that `p50_ms <= p95_ms <= p99_ms <= max_ms` for every model
+--   and `avg_ms` makes sense relative to the skewed latency distribution.
+-- - Document all 4 workarounds (`QUALIFY`, `PIVOT`, `FILTER`, `PERCENTILE_CONT`)
+--   in `docs/mysql_vs_postgres_notes.md`.
+--
+-- INTERVIEW TALKING POINT
+-- -----------------------
+-- Being able to write exact `p50/p95/p99` in MySQL 8 without `PERCENTILE_CONT`
+-- using `CUME_DIST()` (and explaining why `CUME_DIST()` is cleaner than
+-- `NTILE(100)` on small or skewed partitions) is an instant senior-level signal.
+-- ============================================================================

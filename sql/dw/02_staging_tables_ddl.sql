@@ -1,0 +1,92 @@
+-- ============================================================================
+-- FILE: sql/dw/02_staging_tables_ddl.sql
+-- PHASE: Week 4 — Cross-Container ETL Staging Layer
+-- LAYER: MySQL 8 DW (`tl_dw` on mysql-dw :3307)
+-- DEPENDENCIES: sql/dw/01_dw_schema_ddl.sql
+-- ============================================================================
+--
+-- GOAL
+-- ----
+-- Create lightweight, unindexed staging tables (`stg_*`) inside `tl_dw` that act
+-- as the landing zone for incremental batches extracted by Python (`etl/extract.py`)
+-- from `mysql-oltp` (`:3306`) across the two-container network boundary.
+--
+-- WHY STAGING TABLES MATTER IN A TWO-CONTAINER ARCHITECTURE
+-- ---------------------------------------------------------
+-- Because `tl_oltp` and `tl_dw` live on SEPARATE MySQL 8 servers (just like in
+-- production), `mysql-dw` cannot directly `SELECT FROM tl_oltp.llm_requests`.
+-- Instead:
+--   1. Thin Python (`etl/extract.py`) extracts ONLY delta rows since the last
+--      high-water mark from `mysql-oltp` and bulk-loads them into `tl_dw.stg_*`.
+--   2. Pure SQL (`04_etl_scd2_dimensions.sql`, `05_etl_fact_loads.sql`) performs
+--      ALL joins, SHA-256 hash-diffs, SCD2 expirations, and point-in-time lookups
+--      set-based inside `mysql-dw` — keeping the ETL 100% SQL-first!
+--
+-- EXACT SPECIFICATION — STAGING TABLES TO CREATE
+-- ----------------------------------------------
+-- Keep staging tables minimal (no foreign keys, minimal indexes, truncated at
+-- the start of each ETL batch):
+--
+-- 1. `stg_organizations`
+--    - Columns flattened during extract (joining `organizations` + `plans` +
+--      recursive org hierarchy `root_org_id`, `org_depth`, `org_path` from OLTP,
+--      OR staging raw `organizations` + `plans` and computing hierarchy in SQL!):
+--      * `org_id`, `parent_org_id`, `root_org_id`, `org_depth`, `org_path`,
+--        `org_slug`, `org_name`, `plan_code`, `plan_name`, `monthly_base_fee_usd`,
+--        `monthly_budget_usd`, `industry`, `country_code`, `org_created_date`,
+--        `is_active`, `source_updated_at`.
+--
+-- 2. `stg_models`
+--    - Can stage BOTH current `models` AND historical rows from `model_pricing_history`
+--      for initial backfill (or `stg_model_pricing_history` for accurate historical
+--      SCD2 seeding on Run #1!):
+--      * `model_id`, `provider`, `model_code`, `model_family`, `context_window`,
+--        `input_price_per_1m_usd`, `output_price_per_1m_usd`,
+--        `cached_input_price_per_1m_usd`, `is_active`, `effective_from`,
+--        `effective_to`, `source_updated_at`.
+--
+-- 3. `stg_users`
+--    - `user_id`, `org_id`, `email`, `full_name`, `role`, `is_active`,
+--      `user_created_date`, `source_updated_at`.
+--
+-- 4. `stg_api_keys`
+--    - `api_key_id`, `org_id`, `key_prefix`, `label`, `environment`, `is_revoked`,
+--      `source_updated_at`.
+--
+-- 5. `stg_request_statuses`
+--    - `status_id`, `status_code`, `is_billable`, `is_error`.
+--
+-- 6. `stg_llm_requests`
+--    - `request_id` (INDEX or PK for fast join/dedup), `org_id`, `user_id`,
+--      `api_key_id`, `model_id`, `status_id`, `prompt_tokens`, `completion_tokens`,
+--      `cached_tokens`, `cost_usd`, `latency_ms`, `cache_hit`, `region` (extracted
+--      from JSON `metadata` during extract or SQL), `requested_at`, `created_at`.
+--
+-- 7. `stg_org_daily_budgets`
+--    - `org_id`, `budget_date`, `budget_limit_usd`, `spend_usd`, `request_count`,
+--      `source_updated_at`.
+--
+-- 8. `stg_invoices`
+--    - `invoice_id`, `invoice_number`, `org_id`, `billing_period_start`,
+--      `status`, `subtotal_usd`, `tax_usd`, `total_usd`, `created_at`,
+--      `issued_at`, `due_at`, `paid_at`, `source_updated_at`.
+--
+-- MYSQL 8 GOTCHAS
+-- ---------------
+-- - `TRUNCATE TABLE stg_*` is DDL in MySQL and triggers an implicit `COMMIT`.
+--   Run staging truncates BEFORE opening any transform transaction!
+-- - Keep secondary indexes OFF `stg_llm_requests` during `LOAD DATA LOCAL INFILE`
+--   so staging loads fly at 100k+ rows/sec; add only the join key index if
+--   `EXPLAIN` shows `05_etl_fact_loads.sql` needs it.
+--
+-- VERIFICATION CHECKLIST
+-- ----------------------
+-- - Verify all 8 `stg_*` tables exist in `tl_dw` and have column data types
+--   matching `tl_oltp` (zero silent truncation on decimals or timestamps!).
+--
+-- INTERVIEW TALKING POINT
+-- -----------------------
+-- This is the textbook **ELT (Extract → Load to Staging → Transform in SQL)**
+-- architecture used by Airflow + dbt / Fivetran + Snowflake, recreated cleanly
+-- across two isolated MySQL 8 servers.
+-- ============================================================================

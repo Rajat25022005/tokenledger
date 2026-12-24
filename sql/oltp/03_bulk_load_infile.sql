@@ -1,0 +1,83 @@
+-- ============================================================================
+-- FILE: sql/oltp/03_bulk_load_infile.sql
+-- PHASE: Week 1 — Bulk Loading 5M–10M Rows
+-- LAYER: MySQL 8 OLTP (`tl_oltp`)
+-- DEPENDENCIES: sql/oltp/01_schema_ddl.sql, 02_seed_reference_data.sql,
+--               scripts/generate_data.py (CSVs generated in data/generated/)
+-- ============================================================================
+--
+-- GOAL
+-- ----
+-- Load the generated CSV datasets (5M–10M `llm_requests` rows plus parent and
+-- child billing tables) into `tl_oltp` using `LOAD DATA LOCAL INFILE` at peak
+-- throughput while preserving full referential integrity.
+--
+-- EXACT SPECIFICATION — LOAD SEQUENCE & TUNING
+-- --------------------------------------------
+-- 1. Session-level bulk-load optimizations (understand WHY each helps):
+--    - `SET autocommit = 0;` (wrap each table load or shard in a transaction or
+--      commit per 1M-row shard to avoid giant undo logs!)
+--    - `SET unique_checks = 0;` (allows InnoDB change buffering for secondary
+--      unique indexes; re-enable immediately after!)
+--    - `SET foreign_key_checks = 0;` (skips per-row parent lookups during bulk
+--      load — ONLY safe because your generator guarantees valid FKs; you MUST
+--      re-enable and run explicit orphan checks right after!)
+--
+-- 2. Load tables in strict parent-to-child order:
+--    a) `organizations` (handles self-referencing `parent_org_id` cleanly when
+--       root orgs appear first or `foreign_key_checks = 0`)
+--    b) `users`
+--    c) `api_keys`
+--    d) `llm_requests` (load each 1M-row CSV shard with a `COMMIT;` between
+--       shards so InnoDB redo/undo stays bounded and progress is visible)
+--    e) `org_daily_budgets`
+--    f) `invoices`
+--    g) `invoice_line_items`
+--    h) `invoice_jobs`
+--
+-- 3. `LOAD DATA LOCAL INFILE` syntax details to get right:
+--    - Match the exact delimiter (`FIELDS TERMINATED BY ...`), quote character
+--      (`OPTIONALLY ENCLOSED BY '"'`), escape char (`ESCAPED BY '\\'`), line
+--      ending (`LINES TERMINATED BY '\n'`), and `IGNORE 1 LINES` for CSV headers.
+--    - Explicitly list all target column names so CSV column order is never
+--      fragile.
+--    - Use `@var` + `SET col = NULLIF(@var, '')` if any nullable columns were
+--      exported as empty strings instead of `\N`.
+--
+-- 4. Restore session safety flags & update optimizer statistics:
+--    - `SET foreign_key_checks = 1;`
+--    - `SET unique_checks = 1;`
+--    - `SET autocommit = 1;`
+--    - Run `ANALYZE TABLE` on all loaded tables so InnoDB persistent statistics
+--      reflect 5M–10M rows before you inspect any `EXPLAIN` plans!
+--
+-- MYSQL 8 GOTCHAS
+-- ---------------
+-- - Error 3948 ("Loading local data is disabled; this must be enabled on both
+--   the client and server sides"):
+--   * Server side: `local_infile = 1` in `infra/mysql_oltp/my.cnf`
+--   * Client side: pass `--local-infile=1` to the `mysql` CLI!
+-- - Loading a single 10M-row file inside one uncommitted transaction can bloat
+--   the InnoDB undo tablespace and slow down dramatically near the end. Sharding
+--   `llm_requests` into 1M-row CSV chunks and committing after each shard keeps
+--   throughput steady and memory flat.
+-- - Always run `SHOW WARNINGS;` right after every `LOAD DATA` command — zero
+--   warnings is the only acceptable result (warnings mean silent truncation or
+--   coerced NULLs!).
+--
+-- VERIFICATION & "TRY BREAKING IT" EXPERIMENTS
+-- --------------------------------------------
+-- 1. Check row counts across all 13 tables in `tl_oltp` and verify `llm_requests`
+--    has your target 5,000,000–10,000,000 rows.
+-- 2. Check table sizes via `information_schema.TABLES` (`DATA_LENGTH` vs.
+--    `INDEX_LENGTH` in MB) — record these numbers for your README!
+-- 3. Because you disabled `foreign_key_checks` during load, run manual LEFT JOIN
+--    orphan checks confirming 0 requests point to missing orgs/users/keys/models.
+-- 4. Record your bulk load speed (total rows / total seconds = rows/sec).
+--
+-- INTERVIEW TALKING POINT
+-- -----------------------
+-- Explaining why `LOAD DATA INFILE` + sharded commits + `unique_checks=0` +
+-- post-load `ANALYZE TABLE` beats ORM bulk inserts by 20–50x (single-parse
+-- server path, reduced round-trips, InnoDB change buffer batching, bounded undo).
+-- ============================================================================

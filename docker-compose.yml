@@ -1,0 +1,161 @@
+# ==============================================================================
+# FILE: docker-compose.yml
+# PHASE: Phase 0 — Local Infrastructure Topology
+# LAYER: Infra (Dual MySQL 8 + Redis 7)
+# DEPENDENCIES: .env, infra/mysql_oltp/my.cnf, infra/mysql_dw/my.cnf, infra/redis/redis.conf
+# ==============================================================================
+#
+# GOAL
+# ----
+# Orchestrate three isolated services on a shared Docker bridge network:
+#   1. `mysql-oltp` — MySQL 8.0/8.4 hosting `tl_oltp` (live write/read OLTP)
+#   2. `mysql-dw`   — MySQL 8.0/8.4 hosting `tl_dw` (analytical star schema)
+#   3. `redis`      — Redis 7.x (Streams, Lua rate limit, cache, locks, Pub/Sub)
+#
+# Running TWO separate MySQL containers simulates a real production network
+# boundary between OLTP and DW (preventing lazy cross-schema joins in SQL and
+# forcing a realistic staging-table ETL pattern).
+#
+# EXACT SPECIFICATION — SERVICES TO DEFINE
+# ----------------------------------------
+# 1. Service `mysql-oltp`:
+#    - Image: `mysql:8.0` (pin a minor tag like `mysql:8.0.40` for reproducibility)
+#    - Container name: `tl-mysql-oltp`
+#    - Ports: `"${OLTP_DB_PORT:-3306}:3306"`
+#    - Environment: MYSQL_ROOT_PASSWORD, MYSQL_DATABASE (`tl_oltp`), MYSQL_USER,
+#      MYSQL_PASSWORD (sourced from `.env`)
+#    - Volumes:
+#      * Named volume `oltp_data:/var/lib/mysql`
+#      * Bind mount `./infra/mysql_oltp/my.cnf:/etc/mysql/conf.d/custom.cnf:ro`
+#      * Bind mount `./data/generated:/var/lib/mysql-files/generated:ro` (optional
+#        if using server-side LOAD DATA INFILE instead of LOCAL INFILE)
+#    - Healthcheck: `mysqladmin ping -h localhost -u root -p$$MYSQL_ROOT_PASSWORD`
+#      with sensible interval (10s), timeout (5s), retries (10), start_period (20s).
+#
+# 2. Service `mysql-dw`:
+#    - Image: same pinned `mysql:8.0` image as OLTP
+#    - Container name: `tl-mysql-dw`
+#    - Ports: `"${DW_DB_PORT:-3307}:3306"` (host 3307 -> container 3306!)
+#    - Environment: MYSQL_ROOT_PASSWORD, MYSQL_DATABASE (`tl_dw`), MYSQL_USER,
+#      MYSQL_PASSWORD
+#    - Volumes:
+#      * Named volume `dw_data:/var/lib/mysql`
+#      * Bind mount `./infra/mysql_dw/my.cnf:/etc/mysql/conf.d/custom.cnf:ro`
+#      * Bind mount `./data/staging:/var/lib/mysql-files/staging:ro`
+#    - Healthcheck: same `mysqladmin ping` pattern as OLTP.
+#
+# 3. Service `redis`:
+#    - Image: `redis:7-alpine` (pin a minor tag like `redis:7.4-alpine`)
+#    - Container name: `tl-redis`
+#    - Ports: `"${REDIS_PORT:-6379}:6379"`
+#    - Command: `redis-server /usr/local/etc/redis/redis.conf`
+#    - Volumes:
+#      * Named volume `redis_data:/data`
+#      * Bind mount `./infra/redis/redis.conf:/usr/local/etc/redis/redis.conf:ro`
+#    - Healthcheck: `redis-cli ping` expecting `PONG`.
+#
+# 4. Top-level `volumes` & `networks`:
+#    - Named volumes: `oltp_data`, `dw_data`, `redis_data`
+#    - Bridge network: `tokenledger_net`
+#
+# GOTCHAS
+# -------
+# - On macOS Apple Silicon (arm64), official `mysql:8.0` and `redis:7-alpine`
+#   both ship native arm64 images — do NOT force `platform: linux/amd64` or
+#   benchmark numbers will suffer under Rosetta emulation!
+# - Give Docker Desktop / OrbStack enough RAM (at least 6–8 GB) so both MySQL
+#   buffer pools (e.g., 1–2 GB each) + Redis fit comfortably without swapping.
+# - Mount `my.cnf` with read-only (`:ro`) and ensure permissions are not
+#   world-writable (MySQL silently ignores world-writable `.cnf` files!).
+#
+# VERIFICATION CHECKLIST
+# ----------------------
+# - Run `docker compose up -d && docker compose ps` -> all 3 services show `(healthy)`.
+# - Confirm custom configs actually loaded:
+#   * On OLTP: `SHOW VARIABLES LIKE 'local_infile';` -> ON, `SHOW VARIABLES LIKE 'event_scheduler';` -> ON
+#   * On DW: `SHOW VARIABLES LIKE 'cte_max_recursion_depth';` -> matches your my.cnf
+#   * On Redis: `CONFIG GET appendonly` and `CONFIG GET maxmemory-policy` -> match redis.conf
+#
+# INTERVIEW TALKING POINT
+# -----------------------
+# Isolating OLTP and DW onto separate database instances ensures analytical
+# buffer-pool churn, temp-table disk spills, and long-running scans never evict
+# hot OLTP working pages or contend for InnoDB redo-log I/O.
+# ==============================================================================
+
+services:
+  mysql-oltp:
+    image: mysql:8.0.40
+    container_name: tl-mysql-oltp
+    restart: unless-stopped
+    ports:
+      - "${OLTP_DB_PORT:-3306}:3306"
+    environment:
+      MYSQL_ROOT_PASSWORD: "${OLTP_DB_ROOT_PASSWORD:-oltp_root_dev}"
+      MYSQL_DATABASE: "${OLTP_DB_NAME:-tl_oltp}"
+      MYSQL_USER: "${OLTP_DB_USER:-tl_oltp_app}"
+      MYSQL_PASSWORD: "${OLTP_DB_PASSWORD:-oltp_pass_dev}"
+    volumes:
+      - oltp_data:/var/lib/mysql
+      - ./infra/mysql_oltp/my.cnf:/etc/mysql/conf.d/custom.cnf:ro
+      - ./data/generated:/var/lib/mysql-files/generated:ro
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h localhost -u root -p$$MYSQL_ROOT_PASSWORD --silent"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    networks:
+      - tokenledger_net
+
+  mysql-dw:
+    image: mysql:8.0.40
+    container_name: tl-mysql-dw
+    restart: unless-stopped
+    ports:
+      - "${DW_DB_PORT:-3307}:3306"
+    environment:
+      MYSQL_ROOT_PASSWORD: "${DW_DB_ROOT_PASSWORD:-dw_root_dev}"
+      MYSQL_DATABASE: "${DW_DB_NAME:-tl_dw}"
+      MYSQL_USER: "${DW_DB_USER:-tl_dw_etl}"
+      MYSQL_PASSWORD: "${DW_DB_PASSWORD:-dw_pass_dev}"
+    volumes:
+      - dw_data:/var/lib/mysql
+      - ./infra/mysql_dw/my.cnf:/etc/mysql/conf.d/custom.cnf:ro
+      - ./data/staging:/var/lib/mysql-files/staging:ro
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h localhost -u root -p$$MYSQL_ROOT_PASSWORD --silent"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    networks:
+      - tokenledger_net
+
+  redis:
+    image: redis:7.4-alpine
+    container_name: tl-redis
+    restart: unless-stopped
+    ports:
+      - "${REDIS_PORT:-6379}:6379"
+    command: ["redis-server", "/usr/local/etc/redis/redis.conf"]
+    volumes:
+      - redis_data:/data
+      - ./infra/redis/redis.conf:/usr/local/etc/redis/redis.conf:ro
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli ping | grep -q PONG"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    networks:
+      - tokenledger_net
+
+volumes:
+  oltp_data:
+  dw_data:
+  redis_data:
+
+networks:
+  tokenledger_net:
+    driver: bridge
